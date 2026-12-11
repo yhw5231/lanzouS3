@@ -1,0 +1,16 @@
+.reference/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+.env.*
+!.env.example
+*.sqlite3*
+*.db
+master.key
+data/
+*.egg-info/
+.coverage
+.test-tmp/
+artifacts/

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>蓝奏云 · 对象存储网关</title>
+  <link rel="stylesheet" href="/assets/style.css?v=database-keepalive-1"><script defer src="/assets/app.js?v=database-keepalive-1"></script>
+</head>
+<body>
+  <div id="login-view" class="login-view">
+    <form id="login-form" class="login-card">
+      <div class="brand-icon">L<span>↗</span></div><div class="eyebrow">LANZOU GATEWAY</div>
+      <h1>让网盘，接入你的工作流。</h1><p class="muted">登录管理后台，连接蓝奏云与 S3 / OBS 客户端。</p>
+      <label for="admin-password">管理密码</label><input id="admin-password" type="password" autocomplete="current-password" placeholder="输入启动时设置的管理密码" required>
+      <button type="submit" class="primary full">进入控制台 <span>→</span></button>
+      <p class="help">首次启动未设置 ADMIN_PASSWORD 时，随机管理密码会显示在服务日志中。</p>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </div>
+  <div id="app-view" class="app-layout" hidden>
+    <aside>
+      <div class="brand"><div class="brand-icon small">L<span>↗</span></div><div><strong>蓝奏云网关</strong><small>OBJECT STORAGE</small></div></div>
+      <div class="nav-caption">工作空间</div>
+      <nav aria-label="主导航"><button class="nav-item active" data-page="files"><span>▧</span> 文件管理 <span class="nav-arrow">↗</span></button><button class="nav-item" data-page="settings"><span>⚙</span> 连接设置</button></nav>
+      <div class="sidebar-bottom"><div class="protocol-mark"><span class="dot"></span> S3 + OBS</div><p>文件保存在你的蓝奏云账号中</p><button id="logout" class="text-button">退出登录 ↗</button></div>
+    </aside>
+    <main>
+      <header><div class="breadcrumb">工作空间 <span>/</span> <strong id="page-title">文件管理</strong></div><div class="server-label"><span class="dot"></span> 网关运行中</div></header>
+      <section class="content">
+        <div class="page-heading"><div><div class="eyebrow">YOUR CLOUD, CONNECTED</div><h1 id="main-title">文件管理</h1><p id="main-description" class="muted">通过统一接口，管理存放在蓝奏云中的对象。</p></div><button id="go-settings" class="secondary">连接设置 ↗</button></div>
+        <div class="metrics"><div class="metric"><div>已存储对象 <span>▧</span></div><strong id="stat-count">—</strong><small>所有存储桶中的对象总数</small></div><div class="metric"><div>总文件大小 <span>◫</span></div><strong id="stat-size">—</strong><small>所有存储桶的文件总大小</small></div><div class="metric"><div>蓝奏云连接 <span>↗</span></div><strong id="stat-connection" class="connection-text">待配置</strong><small id="connection-detail">前往设置连接账号</small></div></div>
+        <div id="files-page">
+          <div class="endpoint-banner"><div class="endpoint-symbol">⇄</div><div><strong>一个端点，两种协议</strong><p>使用 Access Key 和 Secret Key 连接客户端，选择 Path Style 路径模式。</p></div><code id="endpoint-label">—</code><button id="copy-endpoint" class="text-button">复制端点</button></div>
+          <section class="panel bucket-panel" aria-labelledby="buckets-title"><div class="panel-title"><div><h2 id="buckets-title">项目存储桶 <span id="bucket-count" class="badge">0 个</span></h2><p>为不同项目创建独立的桶，每个桶管理独立的蓝奏云目录组，达到阈值自动分流，同名文件互不覆盖。</p></div><button id="new-bucket" class="primary">＋ 创建存储桶</button></div><div class="bucket-toolbar"><div class="bucket-picker"><label for="bucket-select">当前存储桶</label><select id="bucket-select" aria-describedby="bucket-detail"></select></div><p id="bucket-detail" class="help">为每个项目创建独立的存储桶。</p><button id="delete-bucket" class="text-button">删除空桶</button></div></section>
+          <section class="panel files-panel"><div class="panel-title"><div><h2>当前桶文件 <span id="bucket-badge" class="badge">未选择存储桶</span></h2><p>列表从本地索引加载；核对网盘会分页扫描当前桶全部受管目录。</p><p id="storage-policy" class="help">自动核对默认关闭</p><p id="remote-sync-detail" aria-live="polite">尚未核对网盘</p></div><div class="actions"><button id="refresh" class="secondary" title="刷新本地列表，不请求蓝奏云">↻ 刷新</button><button id="sync-remote" class="secondary">核对网盘</button><button id="upload-button" class="primary">＋ 上传文件</button><input type="file" id="file-picker" hidden multiple></div></div>
+            <div class="filter-row"><label class="search" for="search"><span>⌕</span><input id="search" placeholder="按对象路径前缀筛选…" type="search"></label><span id="file-count" class="muted">共 0 个对象</span></div>
+            <div id="upload-progress" class="upload-progress" hidden><div><span id="upload-label"></span><span id="upload-percent"></span></div><progress id="progress" max="100" value="0"></progress></div>
+            <div class="table-wrap"><table><thead><tr><th>文件名称 / 对象路径</th><th>大小</th><th>上传时间</th><th>网盘状态</th><th>操作</th></tr></thead><tbody id="file-rows"></tbody></table></div>
+            <div id="empty-state" class="empty-state"><div>▧</div><h3>从第一个文件开始</h3><p>配置蓝奏云账号后，可在这里上传文件，<br>或使用 S3 / OBS 客户端连接网关。</p><button id="empty-settings" class="secondary">配置连接 →</button></div>
+            <div class="table-footer"><span id="pagination-label">暂无文件</span><div><button id="previous" class="secondary">上一页</button><button id="next" class="secondary">下一页</button></div></div>
+          </section>
+          <p class="footnote"><span class="dot"></span> 当前仅展示通过本网关上传的文件 · 对象路径及原始文件名由本地索引维护</p>
+        </div>
+        <div id="settings-page" hidden>
+          <div class="settings-grid">
+            <section class="panel"><div class="panel-title"><div><span class="step">01 / CLOUD ACCOUNT</span><h2>连接蓝奏云账号</h2><p>账号密码与登录 Cookie 加密保存在服务端。</p></div></div>
+              <form id="account-form" class="form-body"><label for="username">蓝奏云账号</label><input id="username" autocomplete="username" placeholder="用户名 / 手机号"><label for="lanzou-password">蓝奏云密码</label><input id="lanzou-password" type="password" autocomplete="new-password" placeholder="输入密码，已保存时可留空"><p id="password-status" class="help">保存后立即尝试登录，登录成功才会更新配置。</p>
+                <details><summary>使用 Cookie 登录</summary><p class="help">若账号触发额外验证，请在蓝奏云网页完成登录，再复制网盘请求中的 Cookie。填入后优先使用 Cookie；已有桶时会验证目录归属。</p><label for="cookie">Cookie</label><textarea id="cookie" rows="3" placeholder="ylogin=…; phpdisk_info=…" autocomplete="off"></textarea><label for="user-agent">浏览器 User-Agent（可选）</label><input id="user-agent" placeholder="复制同一请求的 User-Agent，提高 Cookie 兼容性" autocomplete="off"></details>
+                <p id="account-health" class="help" aria-live="polite">默认每 30 分钟检查空闲会话。</p><div class="form-actions"><button type="submit" class="primary">保存并登录</button><button type="button" id="check-connection" class="secondary">检测连接</button></div>
+              </form>
+            </section>
+            <section class="panel"><div class="panel-title"><div><span class="step">02 / GATEWAY</span><h2>网关与存储设置</h2><p>同一套访问凭证适用于 S3 与 OBS 客户端。</p></div></div>
+              <form id="gateway-form" class="form-body"><div class="field-pair"><div><label for="bucket">默认选中的存储桶</label><input id="bucket" required pattern="[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]"></div><div><label for="folder-id">新桶的父目录 ID</label><input id="folder-id" type="number" min="-1" required></div></div><p class="help">可在「文件管理」中创建多个桶。默认桶用于后台初始选择和未指定桶的管理接口；保存名称不会自动创建桶。</p><p class="help">父目录 ID 为 -1 表示根目录。每个桶会新建独立目录，满额后创建同桶新目录；修改此处不移动已有桶。</p><label for="max-size">完整文件上限（MiB）</label><input id="max-size" type="number" min="1" max="1048576" required><p class="help">新安装默认 4096 MiB。超过下方分卷上限会自动拆分；已有配置保留原值。S3 分段上传合并后的大小也受此限制。</p><div class="field-pair"><div><label for="chunk-size">蓝奏云分卷上限（MiB）</label><input id="chunk-size" type="number" min="1" max="4096" required></div><div><label for="folder-file-limit">每目录物理文件数阈值</label><input id="folder-file-limit" type="number" min="1" max="10000" required></div></div><p class="help">分卷默认 100 MiB，请按账号实际单文件上限调整。每目录默认 500 个物理文件，分卷也计数；达到阈值自动创建同桶新目录。500 是分流配置值，并非蓝奏云官方限额。</p><label for="access-key">Access Key</label><input id="access-key" class="mono" required minlength="8" autocomplete="off"><label for="secret-key">Secret Key</label><div class="input-action"><input id="secret-key" class="mono" type="password" placeholder="已生成，留空保持当前密钥" autocomplete="new-password"><button type="button" id="reveal-secret" class="text-button">显示</button></div><div class="form-actions"><button type="submit" class="primary">保存设置</button></div></form>
+            </section>
+          </div>
+          <section class="panel client-panel"><div class="panel-title"><div><span class="step">03 / CLIENT CONNECTION</span><h2>连接你的客户端</h2><p>选择兼容 S3 的自定义服务，或华为 OBS 服务。</p></div></div><div class="client-grid"><div><small>服务地址 / ENDPOINT</small><code id="client-endpoint"></code></div><div><small>REGION</small><code>us-east-1</code></div><div><small>寻址模式</small><code>Path Style</code></div><div><small>签名协议</small><code>AWS V4 / OBS</code></div></div><div class="notice">下载优先返回蓝奏云直链，网关不转发文件流。分卷文件返回下载清单，由客户端下载并合并；普通 S3 / OBS 客户端不会自动合并。直链可能受有效期和 IP 限制。</div></section>
+          <div id="cleanup-notice" class="notice" hidden><span id="cleanup-text"></span><button id="cleanup" class="text-button">重试清理</button></div>
+        </div>
+        <footer>LANZOU GATEWAY <span>个人云盘 · 标准接口</span></footer>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <dialog id="link-dialog"><div class="dialog-heading"><h2>获取文件链接</h2><button id="close-dialog" class="text-button" aria-label="关闭">✕</button></div><p id="link-key" class="muted"></p><label id="download-mode" for="gateway-link">直链跳转地址 · 1 小时有效</label><div class="input-action"><input id="gateway-link" readonly><button class="text-button copy-link" data-target="gateway-link">复制</button></div><div id="single-links"><label for="direct-link">蓝奏云原始直链 · 优先使用</label><div class="input-action"><input id="direct-link" readonly><button class="text-button copy-link" data-target="direct-link">复制</button></div><label for="share-link">蓝奏云分享页</label><div class="input-action"><input id="share-link" readonly><button class="text-button copy-link" data-target="share-link">复制</button></div></div><label for="manifest-link">下载清单地址 · 支持分卷本地合并</label><div class="input-action"><input id="manifest-link" readonly><button class="text-button copy-link" data-target="manifest-link">复制</button></div><p id="link-note" class="help"></p><p class="help">本地运行：python -m app.downloader &quot;下载清单地址&quot; -o &quot;保存文件名&quot;。清单过期后重新获取地址，可复用已完成且通过校验的分卷。</p></dialog>
+  <dialog id="delete-dialog"><h2>删除这个文件？</h2><p id="delete-key" class="muted"></p><p class="help">文件会从网关索引及蓝奏云账号中删除。</p><div class="form-actions"><button id="confirm-delete" class="danger">删除文件</button><button id="cancel-delete" class="secondary">取消</button></div></dialog>
+  <dialog id="bucket-dialog"><h2>创建项目存储桶</h2><p class="help">可以为每个项目分别创建桶，例如 project-web、project-backups。蓝奏云中会为每个桶创建独立目录，S3 / OBS 客户端填写对应桶名即可使用。</p><form id="bucket-form"><label for="new-bucket-name">桶名称</label><input id="new-bucket-name" required minlength="3" maxlength="63" pattern="[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]" placeholder="例如：project-backups" autocomplete="off"><p class="help">3–63 位小写字母、数字、点或短横线；名称在此网关中唯一。</p><div class="form-actions"><button type="submit" class="primary">创建存储桶</button><button id="cancel-bucket" type="button" class="secondary">取消</button></div></form></dialog>
+  <dialog id="delete-bucket-dialog"><h2>删除空桶？</h2><p id="delete-bucket-name" class="muted"></p><p class="help">该桶的所有蓝奏云目录也会删除。桶内有文件、未完成上传或待清理远端文件时不能删除。</p><div class="form-actions"><button id="confirm-delete-bucket" class="danger">删除空桶</button><button id="cancel-delete-bucket" class="secondary">取消</button></div></dialog>
+</body>
+</html>

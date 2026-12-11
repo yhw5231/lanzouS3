@@ -1,0 +1,16 @@
+.git
+.reference
+.venv
+.env
+.env.*
+!.env.example
+data
+*.sqlite3*
+*.db
+master.key
+.test-tmp
+artifacts
+__pycache__
+*.egg-info
+.pytest_cache
+tests

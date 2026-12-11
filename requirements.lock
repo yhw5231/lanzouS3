@@ -1,0 +1,27 @@
+# Runtime versions verified with Python 3.12. Install before pip install --no-deps .
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+cffi==2.1.1
+click==8.5.1
+cryptography==51.0.1
+defusedxml==0.7.1
+fastapi==0.166.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.21
+opentelemetry-api==1.46.1
+pycparser==3.12
+pydantic==2.14.4
+pydantic-core==2.50.5
+starlette==1.10.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+uvicorn==0.56.0
+SQLAlchemy==2.1.10
+PyMySQL[rsa]==1.2.4
+psycopg[binary]==3.3.10
+psycopg-binary==3.3.10
+tzdata==2026.6; sys_platform == 'win32'
