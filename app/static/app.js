@@ -28,6 +28,7 @@ function showLogin() {
   for (const id of ['lanzou-password', 'cookie', 'gateway-link', 'direct-link', 'share-link', 'manifest-link']) $(id).value = '';
   document.querySelectorAll('dialog[open]').forEach((dialog) => dialog.close());
   $('secret-key').value = ''; $('secret-key').type = 'password'; $('reveal-secret').textContent = '显示';
+  $('direct-token').value = ''; $('direct-token-panel').hidden = true; $('direct-client-list').replaceChildren();
 }
 async function enter() {
   $('login-view').hidden = true; $('app-view').hidden = false;
@@ -65,7 +66,29 @@ async function loadConfig(forms = '') {
   $('account-health').textContent = (config.account_keepalive_interval ? '空闲约 ' + Math.ceil(Math.max(60, config.account_keepalive_interval) / 60) + ' 分钟后检查会话' : '自动保活已关闭') + (config.password_saved ? '；失效时尝试密码重登。' : '；仅 Cookie 登录失效后需重新导入。') + (health.error ? ' 最近失败：' + health.error : '');
   $('storage-policy').textContent = '索引数据库：' + ({ sqlite: 'SQLite', mysql: 'MySQL', postgresql: 'PostgreSQL' })[config.database_backend] + ' · ' + (config.remote_sync_interval ? '自动核对间隔至少 ' + Math.max(60, config.remote_sync_interval) + ' 秒' : '自动核对已关闭，点击「核对网盘」时检查文件');
   $('cleanup-notice').hidden = !config.pending_cleanup; $('cleanup-text').textContent = '有 ' + config.pending_cleanup + ' 个网盘文件等待清理。';
+  $('direct-policy').textContent = config.direct_upload_enabled ? 'SDK 直传已启用，文件内容不经过网关。' : 'SDK 直传已关闭。设置 DIRECT_UPLOAD_ENABLED=true 并重启后启用。';
+  $('pair-direct-client').disabled = !config.direct_upload_enabled || !config.buckets.length;
+  const selectedDirectBucket = $('direct-client-bucket').value;
+  $('direct-client-bucket').replaceChildren();
+  for (const bucket of config.buckets) { const option = node('option', '', bucket.name); option.value = bucket.name; $('direct-client-bucket').append(option); }
+  if (config.buckets.some((b) => b.name === selectedDirectBucket)) $('direct-client-bucket').value = selectedDirectBucket;
+  if (forms === 'all') await loadDirectClients();
 }
+async function loadDirectClients() {
+  const result = await api('direct-clients'); $('direct-client-list').replaceChildren();
+  for (const client of result.items) {
+    const row = node('p', 'help'); row.append(node('span', '', client.name + ' · ' + (client.bucket || '全部桶') + ' · 到期 ' + new Date(client.expires * 1000).toLocaleString('zh-CN') + ' '));
+    const revoke = node('button', 'text-button', '撤销'); revoke.type = 'button';
+    revoke.addEventListener('click', () => action(revoke, async () => { await api('direct-clients/' + encodeURIComponent(client.id), { method: 'DELETE' }); $('direct-token').value = ''; $('direct-token-panel').hidden = true; await loadDirectClients(); toast('网关直传凭证已撤销；已下发 Cookie 仍由蓝奏云控制有效期'); }));
+    row.append(revoke); $('direct-client-list').append(row);
+  }
+}
+$('direct-client-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => {
+  const result = await api('direct-clients', { method: 'POST', json: { name: $('direct-client-name').value, bucket: $('direct-client-bucket').value, days: Number($('direct-client-days').value) } });
+  $('direct-token').value = result.token; $('direct-token-panel').hidden = false; await loadDirectClients(); toast('直传凭证已配发，请复制到可信客户端');
+}); });
+$('copy-direct-token').addEventListener('click', () => copy($('direct-token').value));
+$('clear-direct-token').addEventListener('click', () => { $('direct-token').value = ''; $('direct-token-panel').hidden = true; });
 function updateBucketSelection() {
   const bucket = config.buckets.find((item) => item.name === currentBucket);
   $('bucket-count').textContent = config.buckets.length + ' 个';

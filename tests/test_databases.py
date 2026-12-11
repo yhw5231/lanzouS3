@@ -8,6 +8,7 @@ from starlette.testclient import TestClient
 
 from app.config import Settings
 from app.db import Database
+from app.direct_uploads import UploadPlan
 from app.main import create_app
 from app.storage import Storage
 from conftest import FakeLanzou, PASSWORD
@@ -18,7 +19,7 @@ def test_database_storage_admin_and_reopen(tmp_path, backend):
     url = '' if backend == 'sqlite' else os.getenv('TEST_' + backend.upper() + '_URL', '')
     if backend != 'sqlite' and not url:
         pytest.skip('Set TEST_' + backend.upper() + '_URL to a disposable database')
-    settings = Settings(data_dir=tmp_path, database_url=url, admin_password=PASSWORD)
+    settings = Settings(data_dir=tmp_path, database_url=url, admin_password=PASSWORD, direct_upload_enabled=True)
     remote = FakeLanzou()
     app = create_app(settings, remote)
     db, storage = app.state.db, app.state.storage
@@ -68,6 +69,26 @@ def test_database_storage_admin_and_reopen(tmp_path, backend):
             assert reopened.get('test-' + token, secret=True) == {'secret': 'encrypted'}
         finally:
             reopened.close()
+        # Direct task tables and commits use the same backend and longest keys.
+        service = storage.direct
+        paired = service.pair('database-test', name)
+        direct_client = db.one('SELECT * FROM direct_clients WHERE id=?', (paired['id'],))
+        digest = hashlib.md5(b'direct').hexdigest()
+        for index, key in enumerate(keys):
+            plan = service.prepare(direct_client, UploadPlan(
+                request_id='db-direct-' + str(index), bucket=name, key=key, size=6, etag=digest,
+                parts=[{'size': 6, 'md5': digest}]))
+            part = plan['parts'][0]
+            file_id = 'direct-db-' + uuid.uuid4().hex
+            remote.files[file_id] = dict(data=b'direct', key=key, folder_id=part['folder_id'])
+            original_listing = remote.list_files
+            remote.list_files = lambda folder, p=part, fid=file_id: [dict(id=fid, name_all=p['remote_name'], size_bytes=6)] if folder == p['folder_id'] else original_listing(folder)
+            service.report(direct_client, plan['upload_id'], 1, file_id)
+            result = service.complete(direct_client, plan['upload_id'])
+            assert result['etag'] == digest and scoped.get(key)['file_id'] == file_id
+            assert service.complete(direct_client, plan['upload_id']) == result
+            remote.list_files = original_listing
+        service.revoke(paired['id'])
         for key in keys + ['multipart']:
             scoped.delete(key)
         storage.scope(other).delete('a')

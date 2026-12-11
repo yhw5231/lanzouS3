@@ -20,6 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from .auth import password_hash, password_matches, token_hash
 from .config import Settings
 from .db import Database
+from .direct_uploads import register_routes as register_direct_routes
 from .downloads import describe, manifest as download_manifest, part_link
 from .errors import GatewayError
 from .lanzou import LanzouClient
@@ -216,6 +217,7 @@ def create_app(settings=None, backend=None):
                 "database_backend": db.dialect,
                 "remote_sync_interval": settings.remote_sync_interval,
                 "account_keepalive_interval": settings.account_keepalive_interval,
+                "direct_upload_enabled": settings.direct_upload_enabled,
                 "account_health": db.get("account_health", {}),
                 "endpoint": settings.public_url or str(request.base_url).rstrip("/"),
                 "objects": counts["count"], "bytes": counts["size"],
@@ -341,6 +343,8 @@ def create_app(settings=None, backend=None):
     async def remove_bucket(name: str):
         await run_in_threadpool(storage.scope(name).delete_bucket)
         return {"ok": True}
+
+    register_direct_routes(app, storage, admin)
 
     @app.api_route("/", methods=["GET", "PUT", "POST", "DELETE", "HEAD"])
     async def root(request: Request):

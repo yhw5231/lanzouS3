@@ -24,6 +24,7 @@ test = ["pytest>=8,<10", "boto3>=1.35,<2", "esdk-obs-python>=3.24,<4"]
 [project.scripts]
 lanzou-s3 = "app.__main__:main"
 lanzou-download = "app.downloader:main"
+lanzou-upload = "app.uploader:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]

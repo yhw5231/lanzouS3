@@ -20,6 +20,12 @@ USER_AGENT = (
 SAFE_EXTENSIONS = set("zip rar apk ipa txt exe 7z db tar pdf epub mobi azw azw3 lua jar dmg ppt pptx xls xlsx mp3 iso img ttf dll crx conf deb rpm flac pkg cfg doc docx".split())
 
 
+def upload_fields(name, size, folder_id):
+    return {"task": "1", "vie": "2", "ve": "2", "id": "WU_FILE_0",
+            "folder_id_bb_n": str(folder_id), "folder_id": str(folder_id),
+            "name": name, "size": str(size), "type": "application/octet-stream"}
+
+
 def challenge_cookie(page: str):
     match = re.search(r"var\s+arg1\s*=\s*['\"]([0-9a-f]{40})", page, re.I)
     if not match:
@@ -310,6 +316,16 @@ class LanzouClient:
             files.extend(items)
         raise LanzouError("蓝奏云文件列表超过分页安全上限，未返回不完整列表")
 
+    def upload_parameters(self):
+        """Export broad account authority only for an explicitly paired trusted SDK."""
+        with self.lock:
+            self._rpc(47, folder_id=-1)
+            request = self.client.build_request("POST", self.base + "/html5up.php")
+            return {"url": str(request.url), "file_field": "upload_file",
+                    "headers": {"User-Agent": self.client.headers["User-Agent"],
+                                "Referer": self.base + "/mydisk.php",
+                                "Cookie": request.headers.get("cookie", "")}}
+
     def upload(self, path: Path, key: str, folder_id=-1):
         with self.lock:
             # Validate/refresh the session before a non-idempotent upload.
@@ -319,10 +335,7 @@ class LanzouClient:
             name = f"s3_{uuid.uuid4().hex}.{suffix}"
             with path.open("rb") as f:
                 response = self._request("POST", self.base + "/html5up.php",
-                    data={"task": "1", "vie": "2", "ve": "2", "id": "WU_FILE_0",
-                          "folder_id_bb_n": str(folder_id), "folder_id": str(folder_id),
-                          "name": name, "size": str(path.stat().st_size),
-                          "type": "application/octet-stream"},
+                    data=upload_fields(name, path.stat().st_size, folder_id),
                     files={"upload_file": (name, f, "application/octet-stream")},
                     headers={"Referer": self.base + "/mydisk.php"})
             result = self._check(self._json(response))

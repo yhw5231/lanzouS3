@@ -15,3 +15,4 @@ class Settings:
     maintenance_interval: float = 300
     remote_sync_interval: int = field(default_factory=lambda: max(0, int(os.getenv("REMOTE_SYNC_INTERVAL", "0"))))
     account_keepalive_interval: int = field(default_factory=lambda: max(0, int(os.getenv("ACCOUNT_KEEPALIVE_INTERVAL", "1800"))))
+    direct_upload_enabled: bool = field(default_factory=lambda: os.getenv("DIRECT_UPLOAD_ENABLED", "false").lower() == "true")

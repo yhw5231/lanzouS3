@@ -1,6 +1,6 @@
 # 蓝奏云 S3 / OBS 网关
 
-自部署的 Python 服务：在中文管理后台连接蓝奏云账号，客户端通过 S3 或华为 OBS 接口上传、列出文件，后台把文件写入该账号的蓝奏云网盘。下载优先返回蓝奏云直链；大文件自动分卷，由客户端下载各卷并合并，文件流不经过网关。
+自部署的 Python 服务：在中文管理后台连接蓝奏云账号，客户端通过 S3 或华为 OBS 接口上传、列出文件，后台把文件写入该账号的蓝奏云网盘。也提供 Python SDK 直传：网关协调元数据，客户端直接向蓝奏云上传文件。下载优先返回蓝奏云直链；大文件自动分卷，由客户端下载各卷并合并，下载文件流不经过网关。
 
 **每个桶管理独立的一组蓝奏云目录。** 创建桶时建立主目录，物理文件数量达到配置阈值后自动建立同级数据目录。例如 photos、backups 各自使用独立目录组。两种协议访问同一桶时共享对象，不同桶可以保存同名文件。
 
@@ -107,6 +107,81 @@ print(s3.generate_presigned_url("get_object",
 
 可运行示例见 examples/s3_client.py、examples/obs_client.py，使用环境变量传入访问密钥。OBS 需安装 esdk-obs-python，客户端设置 path_style=True、signature="obs"。S3 客户端应关闭可选的流式 checksum 签名；支持普通 SHA256、SHA1、CRC32 与 Content-MD5 校验，未实现 AWS aws-chunked 编码和 CRC32C / CRC64NVME。
 
+## Python SDK 直传上传
+
+适合上传客户端或业务服务器能安装本项目 Python SDK 的场景。文件字节从客户端直接到蓝奏云，网关带宽只用于认证、目录计划、文件列表核验和索引提交。普通 S3 / OBS PUT 和后台网页上传仍走网关；它们不会自动变成直传。浏览器直传和通用 S3 客户端的透明重定向不在此功能范围内。
+
+~~~mermaid
+sequenceDiagram
+    participant C as Python SDK
+    participant G as 网关
+    participant L as 蓝奏云
+    C->>G: 独立直传凭证认证，申请分卷计划
+    G->>G: 分配桶目录、随机文件名、容量预留
+    G-->>C: 计划与账号 Cookie / User-Agent
+    C->>L: multipart POST 直传文件字节
+    L-->>C: 文件 ID
+    C->>G: 回报分卷结果
+    G->>L: 分页查询本任务目录并核验
+    C->>G: 提交完整对象
+    G->>G: 事务更新对象、分卷映射及列表缓存
+    G-->>C: 上传成功
+~~~
+
+1. 服务端配置 `DIRECT_UPLOAD_ENABLED=true` 并重启，默认关闭。
+2. 在「连接设置 → 可信客户端直传」选择项目桶，为自有设备配发专用凭证。凭证默认 30 天有效，只显示一次；服务端仅保存摘要。普通 S3 Access Key / Secret Key 无法换取账号 Cookie。
+3. 客户端安装项目后，将凭证放入环境变量，使用 SDK 或命令行。网关公网地址使用 HTTPS；本机 loopback HTTP 可用于调试，可信专网 HTTP 需显式允许。
+
+~~~python
+import os
+from app.uploader import LanzouSDK, DirectUploadError
+
+with LanzouSDK("https://files.example.com", os.environ["LANZOU_DIRECT_TOKEN"]) as sdk:
+    result = sdk.upload_file(
+        "backup.bin", "project-backups", "daily/backup.bin",
+        metadata={"project": "demo"},
+        state_file="backup-upload.lanzou-upload.json",
+        progress=lambda done, total: print(done, total),
+    )
+    print(result)  # bucket、key、size、etag、part_count、modified
+~~~
+
+~~~powershell
+# LANZOU_DIRECT_TOKEN 通过环境变量或密钥管理器提供，勿写入源码。
+.venv/Scripts/python.exe -m app.uploader backup.bin --endpoint https://files.example.com --bucket project-backups --key daily/backup.bin
+# 安装项目后也可使用 lanzou-upload，参数相同。
+~~~
+
+SDK 在本地预读计算完整文件和每卷 MD5，再通过有长度限制的文件视图上传，不落地额外分卷，不经过网关暂存。每卷上传前重新检查 MD5，发送后再检查实际读取的长度和 MD5；发现源文件变化会将任务标记为不可恢复提交，须取消原任务后重建计划。上传期间不要修改源文件。当前按卷串行发送；进度回调按已确认分卷更新。空文件能否上传仍取决于蓝奏云接口。
+
+失败后保留状态文件，用**相同文件、桶、key、metadata、Content-Type、状态文件和客户端凭证**重新运行。SDK 先按原计划在远端目录中寻找已上传文件，再继续未完成分卷；完成回报可重复提交。状态文件保存任务 ID、原始参数和校验值，不包含 Cookie 或认证凭证。默认在源文件旁自动生成 `.lanzou-upload.json` 文件；只在网关确认完整提交后删除。完整卷可以复用，中断的单卷不能按字节续传。
+
+上传连接中断存在「远端成功但响应丢失」的可能。SDK 会记录已尝试发送的卷；若恢复时仍找不到该卷，会停止并提示稍后再试，不自动重复发送。确认蓝奏云确实未存入该卷后，可传 `retry_missing=True` 或命令行 `--retry-missing` 允许重发。远端列表延迟或不稳定时仍应等待，避免同名重复文件；重复计划名称会拒绝提交，需人工检查。
+
+`sdk.status(upload_id)` 查询任务，`sdk.abort(upload_id)` 取消任务。异常 `DirectUploadError` 提供 `code`、`upload_id`、`state_file`。任务默认 24 小时有效；过期或取消后拒绝取得新的会话参数及提交。网关保留目录容量预留，待原到期时间后再留 24 小时给在途上传结束，维护时仅扫描这些任务目录，将匹配计划名称的孤立文件加入清理队列。远端扫描失败保留预留并重试。超出清理宽限后才继续写入的失控客户端可能留下孤立文件，需手动核对处理。
+
+网关核验指定目录中的唯一随机名称、文件 ID，以及接口确实提供时的精确字节数；分页读取直到空页，不信任客户端任意上报的 ID。核验仅针对当前上传目录，不替换整桶缓存，不开启自动核对，不累计已有对象的缺失次数。网页接口常只返回四舍五入后的大小，此时无法独立核验准确大小；网关也不下载内容重新计算 MD5，MD5 和 ETag 属于可信 SDK 的本地声明，下载器再校验。所有新卷确认后才原子替换索引，失败保留旧对象，旧远端卷按现有垃圾队列清理。
+
+**Cookie 是整个账号的权限，不能约束到桶、目录或一次上传。** 本项目未确认蓝奏云提供受限临时上传令牌，当前直接共享会话只能用于你控制的可信原生客户端。配发凭证时选定的桶只限制网关协调 API，无法阻止持有 Cookie 的设备直接在蓝奏云操作其他文件。撤销专用凭证或关闭直传只会阻止后续网关调用，不会立即撤销已导出的蓝奏云 Cookie；需在蓝奏云侧退出相关会话、撤销登录等方式处理。服务端不下发账号密码，SDK 不把 Cookie 写入状态文件；请勿开启包含认证头的 HTTP 调试日志。
+
+客户端与网关出口不同、蓝奏云会话 IP 绑定、风控或验证码仍可能导致直传失败。SDK 使用相同 User-Agent，兼容已知的网页挑战；不会保证任意网络下都能复用会话。会话失效时先在后台检查连接/重新登录，再恢复原任务取得新参数。当前自动化验证使用受控远端响应，尚未使用真实账号进行跨 IP 上传联调。
+
+协调接口（可供其他语言实现 SDK）：
+
+| 接口 | 用途 |
+| --- | --- |
+| `POST /api/direct-clients` | 管理会话 + CSRF 配发凭证，参数 name、bucket、days |
+| `GET /api/direct-clients` / `DELETE /api/direct-clients/{id}` | 管理会话列出或撤销凭证 |
+| `GET /api/direct/config` | 获取每卷大小、完整文件上限、允许协调的桶 |
+| `POST /api/direct/uploads` | 创建计划；request_id 幂等，bucket、key、size、etag、content_type、metadata、parts[{size,md5}] |
+| `GET /api/direct/uploads/{id}` | 查询任务、分卷、原始提交结果 |
+| `POST /api/direct/uploads/{id}/credentials` | 为活动任务取当前 Cookie / User-Agent 等参数，响应禁止缓存 |
+| `POST /api/direct/uploads/{id}/parts/{n}` | 回报 file_id；传 `{}` 可恢复已上传但未回报的分卷 |
+| `POST /api/direct/uploads/{id}/complete` | 核验全部分卷后事务提交，重复请求返回原结果 |
+| `DELETE /api/direct/uploads/{id}` | 取消任务 |
+
+直传 API 使用 `Authorization: Bearer <专用凭证>`。协调请求只接受最多 2 MiB 元数据；一个客户端最多保留 32 个 pending 任务，每任务最多 10000 卷。任务、预留和凭证摘要使用与对象索引相同的 SQLite / MySQL / PostgreSQL 数据库。仍要求单进程、单实例运行。
+
 ## 直链下载与大文件合并
 
 单卷对象的标准 GET Object / 预签名 GET 返回 HTTP 307，跳转到蓝奏云原始直链，响应不包含文件内容。不同 SDK 对跨域重定向的处理不同，不能保证其 GetObject/download_file 自动完成下载；建议通过下述扩展接口获取直链，再由独立 HTTP 客户端下载。HEAD 返回逻辑文件的完整大小、ETag、原始 Content-Type 和自定义元数据。网关检查 Range 参数，实际范围下载能力取决于蓝奏云 CDN。
@@ -175,6 +250,7 @@ Compose 默认将端口绑定在本机 127.0.0.1:8000。对外部署时通过反
 | SECURE_COOKIE | false | HTTPS 部署设为 true |
 | REMOTE_SYNC_INTERVAL | 0 | 默认关闭自动文件核对；正数启用，最小 60 秒 |
 | ACCOUNT_KEEPALIVE_INTERVAL | 1800 | 空闲会话检测间隔（秒），0 关闭，正数最小 60，按维护周期执行 |
+| DIRECT_UPLOAD_ENABLED | false | 允许后台为可信 SDK 配发专用直传凭证，客户端会接收账号 Cookie |
 
 ## 存储与支持范围
 
@@ -199,7 +275,7 @@ New-Item -ItemType Directory .test-tmp -Force
 
 测试涵盖自动分卷、目录分流、跨目录分页、直链重定向、本地合并、校验与重试、旧索引迁移、覆盖失败回滚及维护清理。Compose 配置校验通过；Docker 镜像构建因 Docker Hub 基础镜像拉取网络超时未完成。
 
-2026-12-11：65 项测试全部验证通过，包含真实 SQLite、MySQL 8.4 和 PostgreSQL 16 的读写、事务回滚、最长对象路径、大小写及末尾空格区分、分段覆盖和重启持久化；完整回归 64 项通过，MySQL 用例因临时测试库未就绪失败，建库后单独重跑通过。账号测试验证空闲保活、Cookie 加密更新、登录失效恢复、重登退避及网络故障不触发密码重登。远端核对测试覆盖缓存分页、整桶扫描失败保留状态、外部删除两次确认、目录间移动、分卷缺失及恢复和桶删除前复核。Python 编译、JavaScript 语法、页面元素引用、依赖一致性及 Compose 配置检查通过。
+2026-12-11：76 项测试用例均已验证通过：完整回归 75 项通过，随后补充的发送期间源文件变化保护用例 1 项通过，并重跑了 3 项直传与恢复用例。使用真实 SQLite、MySQL 8.4 和 PostgreSQL 16 验证读写、事务回滚、最长对象路径、大小写及末尾空格区分、分段覆盖、SDK 任务提交和重启持久化。SDK 测试覆盖文件字节直传、分卷分流与容量预留、结果回报核验、响应丢失恢复、禁止不明确结果自动重发、取消及孤立文件回收、凭证撤销、Cookie 域和请求大小限制；蓝奏云远端仍使用测试替身。账号测试验证空闲保活、Cookie 加密更新、登录失效恢复、重登退避及网络故障不触发密码重登。远端核对测试覆盖缓存分页、整桶扫描失败保留状态、外部删除两次确认、目录间移动、分卷缺失及恢复和桶删除前复核。Python 编译、JavaScript 语法、97 处页面元素引用、依赖一致性和 CLI 帮助检查通过，浏览器验证后台直传设置面板显示正常且无脚本错误；此前 Compose 配置检查通过。
 
 默认测试使用 SQLite，外部库用例跳过。验证外部库时，设置 `TEST_MYSQL_URL` 和 `TEST_POSTGRESQL_URL` 为一次性测试数据库地址。每次运行使用新的空库；测试会写入加密配置，不要指向生产库或复用其他数据目录的数据库。
 

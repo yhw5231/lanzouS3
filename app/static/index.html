@@ -53,6 +53,12 @@
             </section>
           </div>
           <section class="panel client-panel"><div class="panel-title"><div><span class="step">03 / CLIENT CONNECTION</span><h2>连接你的客户端</h2><p>选择兼容 S3 的自定义服务，或华为 OBS 服务。</p></div></div><div class="client-grid"><div><small>服务地址 / ENDPOINT</small><code id="client-endpoint"></code></div><div><small>REGION</small><code>us-east-1</code></div><div><small>寻址模式</small><code>Path Style</code></div><div><small>签名协议</small><code>AWS V4 / OBS</code></div></div><div class="notice">下载优先返回蓝奏云直链，网关不转发文件流。分卷文件返回下载清单，由客户端下载并合并；普通 S3 / OBS 客户端不会自动合并。直链可能受有效期和 IP 限制。</div></section>
+          <section class="panel client-panel"><div class="panel-title"><div><span class="step">04 / DIRECT UPLOAD SDK</span><h2>可信客户端直传</h2><p id="direct-policy"></p></div></div><div class="form-body">
+            <p class="help">SDK 先向网关申请目录与分卷计划，再直接上传蓝奏云，最后回报结果并提交索引。直传会向客户端下发整个蓝奏云账号的 Cookie，请仅授权自己的设备。下方桶限制仅约束网关协调接口，无法限制 Cookie 在蓝奏云的权限。撤销凭证不会使已下发的 Cookie 失效。</p>
+            <form id="direct-client-form"><div class="field-pair"><div><label for="direct-client-name">客户端名称</label><input id="direct-client-name" required maxlength="128" placeholder="例如：备份服务器"></div><div><label for="direct-client-bucket">允许协调的桶</label><select id="direct-client-bucket"></select></div></div><label for="direct-client-days">凭证有效天数</label><input id="direct-client-days" type="number" value="30" min="1" max="365" required><div class="form-actions"><button id="pair-direct-client" class="primary" type="submit">配发直传凭证</button></div></form>
+            <div id="direct-token-panel" hidden><label for="direct-token">本次新凭证 · 请立即保存，仅显示一次</label><div class="input-action"><input id="direct-token" type="password" readonly autocomplete="off"><button id="copy-direct-token" class="text-button" type="button">复制</button><button id="clear-direct-token" class="text-button" type="button">清除</button></div></div>
+            <div id="direct-client-list" aria-live="polite"></div>
+          </div></section>
           <div id="cleanup-notice" class="notice" hidden><span id="cleanup-text"></span><button id="cleanup" class="text-button">重试清理</button></div>
         </div>
         <footer>LANZOU GATEWAY <span>个人云盘 · 标准接口</span></footer>

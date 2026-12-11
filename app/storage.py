@@ -87,6 +87,8 @@ class Storage:
             self.expire_uploads()
             if self.db.one("SELECT count(*) AS n FROM objects WHERE bucket=?", (self.bucket,))["n"] or self.db.one("SELECT count(*) AS n FROM uploads WHERE bucket=?", (self.bucket,))["n"]:
                 raise GatewayError("BucketNotEmpty", "The bucket contains objects or multipart uploads.", 409)
+            if self.db.one("SELECT count(*) AS n FROM direct_uploads WHERE bucket=? AND state IN ('pending','expired','aborted')", (self.bucket,))["n"]:
+                raise GatewayError("BucketNotEmpty", "SDK uploads still hold folder reservations; cancel and wait for task cleanup.", 409)
             self.collect_garbage()
             if self.db.one("SELECT count(*) AS n FROM garbage WHERE bucket=?", (self.bucket,))["n"]:
                 raise GatewayError("BucketNotEmpty", "Remote files are still awaiting cleanup. Retry cleanup first.", 409)
@@ -126,7 +128,11 @@ class Storage:
                 SELECT file_id FROM object_segments WHERE folder_id=? AND present=1
                 UNION SELECT file_id FROM garbage WHERE folder_id=?
                 UNION SELECT file_id FROM remote_files WHERE folder_id=?) AS occupied""", (folder_id, folder_id, folder_id))["n"]
-            if occupied < maximum:
+            reserved = self.db.one("""SELECT count(*) AS n FROM direct_parts p JOIN direct_uploads u ON u.id=p.upload_id
+                                     WHERE p.folder_id=? AND u.state IN ('pending','expired','aborted')
+                                     AND (p.file_id='' OR p.file_id NOT IN (SELECT file_id FROM remote_files WHERE folder_id=?))""",
+                                   (folder_id, folder_id))["n"]
+            if occupied + reserved < maximum:
                 return folder_id
         folder_id = str(self.backend.create_folder("s3_" + self.bucket + "_data_" + uuid.uuid4().hex[:8], primary["parent_id"]))
         try:
@@ -355,6 +361,8 @@ class Storage:
     def maintain(self):
         with self.lock:
             self.expire_uploads()
+            if hasattr(self, "direct"):
+                self.direct.maintain()
             self.collect_garbage()
         self.sync_remote_if_due()
 

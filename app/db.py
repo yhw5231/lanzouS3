@@ -54,6 +54,18 @@ def schema(dialect):
     table("remote_syncs", col("bucket", String(63), True), col("checked_at", String(40), default=""),
           col("attempted_at", String(40), default=""), col("folder_count", Integer, default="0"),
           col("file_count", Integer, default="0"), col("error", String(500), default=""))
+    table("direct_clients", col("id", String(64), True), col("token_hash", String(64)),
+          col("name", String(128)), col("bucket", String(63)), col("created", Float(53)), col("expires", Float(53)))
+    table("direct_uploads", col("id", String(64), True), col("client_id", String(64)),
+          col("request_id", String(64)), col("bucket", String(63)), col("key", key_type),
+          col("size", BigInteger), col("etag", String(32)), col("content_type", Text), col("metadata", long_text),
+          col("created", Float(53)), col("expires", Float(53)), col("state", String(16)),
+          col("cleanup_after", Float(53), default="0"), col("result", long_text))
+    table("direct_parts", col("upload_id", String(64), True), col("number", Integer, True),
+          col("folder_id", String(191)), col("remote_name", String(191)), col("size", BigInteger),
+          col("byte_offset", BigInteger), col("md5", String(32)), col("file_id", String(255), default=""))
+    Index("direct_client_request", metadata.tables["direct_uploads"].c.client_id,
+          metadata.tables["direct_uploads"].c.request_id, unique=True)
     for name, tab, columns in (
         ("segments_folder", "object_segments", ["folder_id"]),
         ("remote_files_bucket_folder", "remote_files", ["bucket", "folder_id"]),
@@ -62,6 +74,8 @@ def schema(dialect):
         ("segments_bucket_file", "object_segments", ["bucket", "file_id"]),
         ("remote_files_folder", "remote_files", ["folder_id"]),
         ("remote_files_id", "remote_files", ["file_id"]),
+        ("direct_parts_folder", "direct_parts", ["folder_id"]),
+        ("direct_uploads_state", "direct_uploads", ["state", "expires"]),
     ):
         Index(name, *(metadata.tables[tab].c[column] for column in columns))
     return metadata

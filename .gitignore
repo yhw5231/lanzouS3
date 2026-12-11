@@ -14,3 +14,4 @@ data/
 .coverage
 .test-tmp/
 artifacts/
+*.lanzou-upload.json
