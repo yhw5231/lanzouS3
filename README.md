@@ -66,7 +66,13 @@ DATABASE_URL=postgresql+psycopg://lanzou:password@127.0.0.1:5432/lanzou
 
 ## 按项目使用多个存储桶
 
-在「文件管理 → 项目存储桶」点击「创建存储桶」，可依次建立 project-web、project-backups 等多个桶。创建后会选中新桶；切换「当前存储桶」即可查看和管理该项目的文件。每个项目的 S3 / OBS 客户端填写自己的桶名，使用同一个 Endpoint。SDK 也可以调用 CreateBucket 创建桶、ListBuckets 列出所有桶。
+在「文件管理」点击「创建存储桶」，可依次建立 project-web、project-backups 等多个桶。创建后会选中新桶；切换「当前存储桶」即可查看和管理该项目的文件。每个项目的 S3 / OBS 客户端填写自己的桶名，使用同一个 Endpoint。SDK 也可以调用 CreateBucket 创建桶、ListBuckets 列出所有桶。
+
+「文件管理」按对象路径前缀搜索，支持按网盘状态筛选、按名称、大小或上传时间排序。筛选和排序覆盖整个桶，每页显示 50 条。切换桶时清除筛选，保留排序。点击「刷新」只更新索引列表和网关概览，点击「核对网盘」才会扫描当前桶的受管目录。
+
+后台批量上传会按选择顺序逐个处理。某个文件超限或上传失败时，其他文件继续上传，结束后可查看失败文件名和原因。切换存储桶不会改变本批文件的上传目标。同一桶内上传同名文件会覆盖原对象。
+
+管理接口 `GET /api/objects` 在原有 `bucket`、`prefix`、`offset`、`limit` 基础上增加两个可选参数。`status` 可选 `all`（默认）、`unchecked`（待核对）、`normal`（正常）、`suspect`（待复核）、`missing`（缺失或已移出）。`sort` 可选 `key`（默认）、`size`、`modified`，前置 `-` 表示降序，如 `sort=-size`。`total` 返回筛选后的文件数。S3 / OBS 的列表接口不变。
 
 每个桶映射到独立的蓝奏云目录组。同一个对象路径（例如 images/logo.png）可以同时存在于不同桶中，上传、列表、链接和删除均按桶处理。只有空桶、没有未完成的分段上传且远端垃圾已清理时，才可删除桶及其全部目录。
 
@@ -269,6 +275,13 @@ Compose 默认将端口绑定在本机 127.0.0.1:8000。对外部署时通过反
 .venv/Scripts/python.exe -m pip install -e '.[test]'
 New-Item -ItemType Directory .test-tmp -Force
 .venv/Scripts/python.exe -m pytest -q --basetemp=.test-tmp/manual
+~~~
+
+已安装 Chrome 时，可以单独运行控制台浏览器回归测试。测试使用临时网关和模拟网盘，覆盖首次配置、混合上传、筛选、长文件名、移动端布局和失败重试。Playwright 只用于该项测试。
+
+~~~powershell
+.venv/Scripts/python.exe -m pip install playwright
+.venv/Scripts/python.exe -m pytest -q tests/console_browser.py --basetemp=.test-tmp/browser
 ~~~
 
 集成测试启动真实 HTTP 服务，使用 boto3 和华为 OBS SDK 检查签名、上传、列表、下载、桶隔离、分段和失败恢复；远端网盘在测试中使用替身。蓝奏云适配层另用受控 HTTP 响应验证新旧登录、Cookie 归属检查、multipart 表单和直链解析。测试不消耗真实网盘账号。

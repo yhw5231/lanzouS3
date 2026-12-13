@@ -8,6 +8,7 @@ import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import httpx
 from cryptography.fernet import InvalidToken
@@ -203,14 +204,15 @@ def create_app(settings=None, backend=None):
         return response
 
     @app.get("/api/config", dependencies=[Depends(admin)])
-    async def config(request: Request):
+    def config(request: Request):
         creds = db.get("credentials", secret=True)
         account = db.get("account", {}, secret=True)
-        counts = db.one("SELECT count(*) AS count, coalesce(sum(size),0) AS size FROM objects")
-        return {"bucket": storage.bucket, "folder_id": db.get("gateway", {}).get("folder_id", -1),
-                "max_size_mb": storage.limit // (1024 * 1024), "access_key": creds["access_key"],
-                "chunk_size_mb": storage.chunk_limit // (1024 * 1024),
-                "folder_file_limit": db.get("gateway", {}).get("folder_file_limit", 500),
+        buckets = storage.buckets()
+        gateway = db.get("gateway", {})
+        return {"bucket": gateway.get("bucket", "lanzou"), "folder_id": gateway.get("folder_id", -1),
+                "max_size_mb": gateway.get("max_size_mb", 4096), "access_key": creds["access_key"],
+                "chunk_size_mb": gateway.get("chunk_size_mb", 100),
+                "folder_file_limit": gateway.get("folder_file_limit", 500),
                 "username": account.get("username", ""), "password_saved": bool(account.get("password")),
                 "user_agent": account.get("user_agent", ""),
                 "cookie_saved": bool(db.get("lanzou_cookies", [], secret=True)),
@@ -220,8 +222,8 @@ def create_app(settings=None, backend=None):
                 "direct_upload_enabled": settings.direct_upload_enabled,
                 "account_health": db.get("account_health", {}),
                 "endpoint": settings.public_url or str(request.base_url).rstrip("/"),
-                "objects": counts["count"], "bytes": counts["size"],
-                "buckets": storage.buckets(),
+                "objects": sum(b["objects"] for b in buckets), "bytes": sum(b["bytes"] for b in buckets),
+                "buckets": buckets,
                 "pending_cleanup": db.one("SELECT count(*) AS n FROM garbage")["n"]}
 
     @app.get("/api/credentials", dependencies=[Depends(admin)])
@@ -271,13 +273,31 @@ def create_app(settings=None, backend=None):
         return {"items": await run_in_threadpool(storage.backend.folders, parent)}
 
     @app.get("/api/objects", dependencies=[Depends(admin)])
-    async def objects(bucket: str = "", prefix: str = "", offset: int = 0, limit: int = 100):
+    def objects(bucket: str = "", prefix: str = "", offset: int = 0, limit: int = 100,
+                status: Literal["all", "unchecked", "normal", "suspect", "missing"] = "all",
+                sort: Literal["key", "-key", "modified", "-modified", "size", "-size"] = "key"):
         bucket = bucket or storage.bucket
         storage.scope(bucket).bucket_info()
         limit, offset = min(max(limit, 1), 500), max(offset, 0)
-        rows = db.all("SELECT bucket,key,size,etag,content_type,modified,remote_name,file_id,status,checked_at, (SELECT CASE WHEN count(*)=0 THEN 1 ELSE count(*) END FROM object_segments s WHERE s.bucket=objects.bucket AND s.key=objects.key) AS part_count FROM objects WHERE bucket=? AND substr(key,1,?)=? ORDER BY key LIMIT ? OFFSET ?",
-                      (bucket, len(prefix), prefix, limit, offset))
-        total = db.one("SELECT count(*) AS n FROM objects WHERE bucket=? AND substr(key,1,?)=?", (bucket, len(prefix), prefix))["n"]
+        conditions, args = ["bucket=?"], [bucket]
+        if prefix:
+            conditions.append("substr(key,1,?)=?")
+            args.extend([len(prefix), prefix])
+        if status in ("normal", "unchecked"):
+            conditions.append("status='available'")
+            conditions.append("checked_at=''" if status == "unchecked" else "checked_at!=''")
+        elif status != "all":
+            conditions.append("status=?")
+            args.append(status)
+        where = " AND ".join(conditions)
+        # A stable key tie-breaker keeps equal sizes/timestamps on distinct pages.
+        order = {"key": "key", "-key": "key DESC", "size": "size, key", "-size": "size DESC, key",
+                 "modified": "modified, key", "-modified": "modified DESC, key"}[sort]
+        rows = db.all(f"""SELECT bucket,key,size,etag,content_type,modified,remote_name,file_id,status,checked_at,
+                          (SELECT CASE WHEN count(*)=0 THEN 1 ELSE count(*) END FROM object_segments s
+                           WHERE s.bucket=objects.bucket AND s.key=objects.key) AS part_count
+                          FROM objects WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?""", [*args, limit, offset])
+        total = db.one(f"SELECT count(*) AS n FROM objects WHERE {where}", args)["n"]
         return {"items": rows, "total": total, "offset": offset, "limit": limit}
 
     @app.post("/api/remote/sync", dependencies=[Depends(admin)])

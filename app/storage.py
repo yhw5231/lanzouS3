@@ -33,7 +33,10 @@ class Storage:
 
     @property
     def bucket(self):
-        return getattr(self, "_bucket", self.db.get("gateway", {}).get("bucket", "lanzou"))
+        # Avoid opening a second connection for settings inside scoped transactions.
+        if hasattr(self, "_bucket"):
+            return self._bucket
+        return self.db.get("gateway", {}).get("bucket", "lanzou")
 
     def scope(self, bucket):
         scoped = object.__new__(Storage)

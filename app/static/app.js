@@ -1,250 +1,668 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
-let csrf = '', config = {}, offset = 0, total = 0, uploadBusy = false, deleteKey = '', currentBucket = '';
-let filesRequest = 0, deleteObjectBucket = '', bucketToDelete = '';
-let activeUpload = null, sessionGeneration = 0;
-let syncBusy = false;
 const pageSize = 50;
-let toastTimer, searchTimer;
-function toast(message, error = false) {
-  $('toast').textContent = message; $('toast').hidden = false;
-  $('toast').classList.toggle('error-toast', error);
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, error ? 9000 : 3500);
+let csrf = '', config = {}, currentBucket = '', offset = 0;
+let sessionGeneration = 0, filesRequest = 0, configRequest = 0;
+let toastTimer, searchTimer, activeUpload, pendingDelete, bucketToDelete;
+let uploadBusy = false, syncBusy = false;
+
+function node(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
 }
+
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const use = document.createElementNS(svg.namespaceURI, 'use');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  use.setAttribute('href', '/assets/icons.svg#' + name);
+  svg.append(use);
+  return svg;
+}
+
+function toast(message, error = false) {
+  const notice = $('toast');
+  // Native modal dialogs place the rest of the document outside the top layer.
+  (document.querySelector('dialog[open]') || document.body).append(notice);
+  notice.textContent = message;
+  notice.hidden = false;
+  notice.classList.toggle('error-toast', error);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { notice.hidden = true; }, error ? 9000 : 3500);
+}
+
+for (const dialog of document.querySelectorAll('dialog')) {
+  dialog.addEventListener('close', () => {
+    if (dialog.contains($('toast'))) $('toast').hidden = true;
+  });
+}
+
 async function api(path, options = {}) {
   const generation = sessionGeneration;
-  const headers = { 'X-CSRF-Token': csrf, ...options.headers };
-  if (options.json) { headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(options.json); delete options.json; }
-  const response = await fetch('/api/' + path, { ...options, headers, credentials: 'same-origin' });
-  let data; try { data = await response.json(); } catch { throw new Error('服务返回了无法识别的响应'); }
+  const headers = { 'X-CSRF-Token': csrf };
+  const { json, ...request } = options;
+  if (json) {
+    headers['Content-Type'] = 'application/json';
+    request.body = JSON.stringify(json);
+  }
+  const response = await fetch('/api/' + path, { ...request, headers, credentials: 'same-origin' });
+  const data = await response.json().catch(() => null);
   if (generation !== sessionGeneration) throw new Error('会话已变化，请重新操作');
   if (response.status === 401 && path !== 'login') showLogin();
-  if (!response.ok) throw new Error(typeof data.message === 'string' ? data.message : '请求失败，请检查输入参数');
+  if (!data) throw new Error('服务返回了无法识别的响应');
+  if (!response.ok) throw new Error(data.message || '请求失败，请检查输入参数');
   return data;
 }
+
+async function action(button, operation) {
+  const generation = sessionGeneration;
+  if (button.disabled) return;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  try {
+    await operation();
+  } catch (error) {
+    if (generation === sessionGeneration) toast(error.message, true);
+  } finally {
+    button.removeAttribute('aria-busy');
+    button.disabled = false;
+    if (config.buckets && ['sync-remote', 'pair-direct-client'].includes(button.id)) updateBucketSelection();
+  }
+}
+
+function setPasswordVisibility(visible) {
+  $('admin-password').type = visible ? 'text' : 'password';
+  $('show-password').setAttribute('aria-pressed', String(visible));
+  $('show-password').setAttribute('aria-label', visible ? '隐藏管理密码' : '显示管理密码');
+  $('show-password').replaceChildren(icon(visible ? 'eye-off' : 'eye'));
+}
+
 function showLogin() {
-  sessionGeneration++; filesRequest++; activeUpload?.abort();
-  csrf = ''; $('app-view').hidden = true; $('login-view').hidden = false;
-  for (const id of ['lanzou-password', 'cookie', 'gateway-link', 'direct-link', 'share-link', 'manifest-link']) $(id).value = '';
+  sessionGeneration++;
+  filesRequest++;
+  configRequest++;
+  clearTimeout(searchTimer);
+  activeUpload?.abort();
+  csrf = currentBucket = '';
+  config = {};
+  uploadBusy = syncBusy = false;
+  $('app-view').hidden = $('dashboard').hidden = $('toast').hidden = true;
+  $('login-view').hidden = false;
+  $('copy-endpoint').disabled = true;
+  $('endpoint-label').textContent = '—';
+  $('upload-progress').hidden = $('upload-result').hidden = true;
+  $('sync-remote').querySelector('span').textContent = '核对网盘';
+  for (const form of document.forms) form.reset();
+  for (const id of ['gateway-link', 'direct-link', 'share-link', 'manifest-link', 'direct-token']) $(id).value = '';
+  for (const id of ['file-rows', 'direct-client-list', 'upload-failures', 'direct-client-bucket']) $(id).replaceChildren();
   document.querySelectorAll('dialog[open]').forEach((dialog) => dialog.close());
-  $('secret-key').value = ''; $('secret-key').type = 'password'; $('reveal-secret').textContent = '显示';
-  $('direct-token').value = ''; $('direct-token-panel').hidden = true; $('direct-client-list').replaceChildren();
+  $('secret-key').type = 'password';
+  $('reveal-secret').textContent = '显示';
+  $('direct-token-panel').hidden = true;
+  setPasswordVisibility(false);
 }
+
 async function enter() {
-  $('login-view').hidden = true; $('app-view').hidden = false;
-  offset = 0; $('search').value = ''; setPage('files');
-  try { await loadConfig('all'); await loadFiles(); } catch (error) { toast(error.message, true); }
+  $('login-view').hidden = true;
+  $('app-view').hidden = false;
+  $('config-error').hidden = true;
+  $('sort').value = 'key';
+  clearFilters();
+  setPage('files');
+  try {
+    await loadConfig({ forms: 'all', refreshFiles: true });
+  } catch (error) {
+    if (!csrf) return;
+    $('config-error').querySelector('span').textContent = '无法加载网关设置。' + error.message;
+    $('config-error').hidden = false;
+  }
 }
+
+function setPage(page) {
+  const files = page === 'files';
+  $('files-page').hidden = !files;
+  $('settings-page').hidden = files;
+  $('main-title').textContent = files ? '文件管理' : '连接设置';
+  for (const button of document.querySelectorAll('[data-page]')) {
+    if (button.dataset.page === page) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  if (!files && csrf) loadDirectClients().catch((error) => toast(error.message, true));
+  window.scrollTo(0, 0);
+}
+
 function size(bytes) {
-  if (!bytes) return '0 B'; const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  if (!bytes) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   return (bytes / 1024 ** i).toLocaleString('zh-CN', { maximumFractionDigits: i ? 2 : 0 }) + ' ' + units[i];
 }
-async function loadConfig(forms = '') {
-  config = await api('config');
-  const previous = currentBucket;
-  currentBucket = config.buckets.some((b) => b.name === previous) ? previous : (config.buckets.find((b) => b.name === config.bucket)?.name || config.buckets[0]?.name || config.bucket);
-  if (previous !== currentBucket) { offset = 0; $('search').value = ''; }
+
+const dateTime = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+});
+function formatTime(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '—' : dateTime.format(date);
+}
+
+async function loadConfig({ forms = '', selectBucket = '', refreshFiles = false } = {}) {
+  const request = ++configRequest;
+  const result = await api('config');
+  if (request !== configRequest) return;
+  config = result;
+  const buckets = config.buckets;
+  const previousBucket = currentBucket;
+  currentBucket = buckets.find((b) => b.name === (selectBucket || currentBucket))?.name
+    || buckets.find((b) => b.name === config.bucket)?.name || buckets[0]?.name || '';
+  if (currentBucket !== previousBucket) clearFilters();
   $('bucket-select').replaceChildren();
-  if (!config.buckets.length) { const option = node('option', '', '尚未创建存储桶'); option.value = ''; $('bucket-select').append(option); }
-  for (const bucket of config.buckets) { const option = node('option', '', bucket.name + ' · ' + bucket.objects + ' 个文件 · ' + size(bucket.bytes) + (bucket.name === config.bucket ? '（默认）' : '')); option.value = bucket.name; option.title = '蓝奏云目录 ID：' + bucket.folder_id; $('bucket-select').append(option); }
+  if (!buckets.length) $('bucket-select').add(new Option('暂无存储桶', ''));
+  for (const bucket of buckets) {
+    const option = new Option(bucket.name + (bucket.name === config.bucket ? '（默认）' : ''), bucket.name);
+    option.title = `${bucket.objects} 个文件 · ${size(bucket.bytes)} · 目录 ID ${bucket.folder_id}`;
+    $('bucket-select').add(option);
+  }
   updateBucketSelection();
-  $('stat-count').textContent = config.objects.toLocaleString('zh-CN'); $('stat-size').textContent = size(config.bytes);
-  $('endpoint-label').textContent = config.endpoint; $('client-endpoint').textContent = config.endpoint;
+  $('bucket-count').textContent = buckets.length;
+  $('stat-count').textContent = config.objects.toLocaleString('zh-CN');
+  $('stat-size').textContent = size(config.bytes);
+  $('endpoint-label').textContent = $('client-endpoint').textContent = config.endpoint;
+  $('copy-endpoint').disabled = false;
   if (forms === 'all' || forms === 'gateway') {
-    $('bucket').value = config.bucket; $('folder-id').value = config.folder_id; $('max-size').value = config.max_size_mb;
-    $('chunk-size').value = config.chunk_size_mb; $('folder-file-limit').value = config.folder_file_limit;
-    $('access-key').value = config.access_key;
+    for (const [id, value] of Object.entries({
+      bucket: config.bucket, 'folder-id': config.folder_id, 'max-size': config.max_size_mb,
+      'chunk-size': config.chunk_size_mb, 'folder-file-limit': config.folder_file_limit, 'access-key': config.access_key,
+    })) $(id).value = value;
   }
   if (forms === 'all' || forms === 'account') {
-    $('username').value = config.username; $('user-agent').value = config.user_agent || '';
-    $('password-status').textContent = config.password_saved ? '密码已加密保存，同一账号留空可重新登录；更换账号时需重新输入密码。' : '保存后立即尝试登录，登录成功才会更新配置。';
+    $('username').value = config.username;
+    $('user-agent').value = config.user_agent || '';
+    $('password-status').textContent = config.password_saved
+      ? '密码已加密保存，同一账号可留空。更换账号时需重新输入密码。' : '登录成功后才会更新账号配置。';
   }
   const health = config.account_health || {};
-  $('stat-connection').textContent = ({ connected: '已连接', expired: '登录失效', error: '检测失败' })[health.state] || (config.cookie_saved || config.password_saved ? '待检测' : '待配置');
-  $('connection-detail').textContent = health.error || (health.last_success_at ? '最近成功：' + new Date(health.last_success_at).toLocaleString('zh-CN', { hour12: false }) : config.username || '前往设置连接账号');
-  $('account-health').textContent = (config.account_keepalive_interval ? '空闲约 ' + Math.ceil(Math.max(60, config.account_keepalive_interval) / 60) + ' 分钟后检查会话' : '自动保活已关闭') + (config.password_saved ? '；失效时尝试密码重登。' : '；仅 Cookie 登录失效后需重新导入。') + (health.error ? ' 最近失败：' + health.error : '');
-  $('storage-policy').textContent = '索引数据库：' + ({ sqlite: 'SQLite', mysql: 'MySQL', postgresql: 'PostgreSQL' })[config.database_backend] + ' · ' + (config.remote_sync_interval ? '自动核对间隔至少 ' + Math.max(60, config.remote_sync_interval) + ' 秒' : '自动核对已关闭，点击「核对网盘」时检查文件');
-  $('cleanup-notice').hidden = !config.pending_cleanup; $('cleanup-text').textContent = '有 ' + config.pending_cleanup + ' 个网盘文件等待清理。';
-  $('direct-policy').textContent = config.direct_upload_enabled ? 'SDK 直传已启用，文件内容不经过网关。' : 'SDK 直传已关闭。设置 DIRECT_UPLOAD_ENABLED=true 并重启后启用。';
-  $('pair-direct-client').disabled = !config.direct_upload_enabled || !config.buckets.length;
-  const selectedDirectBucket = $('direct-client-bucket').value;
-  $('direct-client-bucket').replaceChildren();
-  for (const bucket of config.buckets) { const option = node('option', '', bucket.name); option.value = bucket.name; $('direct-client-bucket').append(option); }
-  if (config.buckets.some((b) => b.name === selectedDirectBucket)) $('direct-client-bucket').value = selectedDirectBucket;
-  if (forms === 'all') await loadDirectClients();
+  const state = { connected: '已连接', expired: '登录失效', error: '检测失败' }[health.state]
+    || (config.cookie_saved || config.password_saved ? '待检测' : '待配置');
+  $('stat-connection').textContent = state;
+  $('connection-detail').textContent = state + (health.error ? ' · ' + health.error
+    : health.last_success_at ? ' · 最近成功连接 ' + formatTime(health.last_success_at) : '');
+  $('account-health').textContent = (config.account_keepalive_interval
+    ? `空闲约 ${Math.ceil(Math.max(60, config.account_keepalive_interval) / 60)} 分钟后检查会话。` : '自动保活已关闭。')
+    + (config.password_saved ? '失效时尝试密码重登。' : '仅使用 Cookie 登录时，失效后需重新导入。');
+  const database = { sqlite: 'SQLite', mysql: 'MySQL', postgresql: 'PostgreSQL' }[config.database_backend];
+  $('storage-policy').textContent = database + ' 本地索引 · ' + (config.remote_sync_interval
+    ? `自动核对间隔至少 ${Math.max(60, config.remote_sync_interval)} 秒` : '自动核对已关闭');
+  $('cleanup-notice').hidden = !config.pending_cleanup;
+  $('cleanup-text').textContent = `有 ${config.pending_cleanup} 个网盘文件等待清理。`;
+  $('direct-policy').textContent = config.direct_upload_enabled ? 'SDK 直传已启用，文件内容不经过网关。'
+    : 'SDK 直传已关闭。设置 DIRECT_UPLOAD_ENABLED=true 并重启后启用。';
+  const picker = $('direct-client-bucket');
+  const selected = picker.value;
+  picker.replaceChildren(...buckets.map(({ name }) => new Option(name, name)));
+  picker.value = buckets.some((b) => b.name === selected) ? selected : currentBucket;
+  if (forms === 'all') $('dashboard').hidden = false;
+  // A settings refresh can also discover that another client removed the selected bucket.
+  if (refreshFiles || currentBucket !== previousBucket) return loadFiles();
 }
-async function loadDirectClients() {
-  const result = await api('direct-clients'); $('direct-client-list').replaceChildren();
-  for (const client of result.items) {
-    const row = node('p', 'help'); row.append(node('span', '', client.name + ' · ' + (client.bucket || '全部桶') + ' · 到期 ' + new Date(client.expires * 1000).toLocaleString('zh-CN') + ' '));
-    const revoke = node('button', 'text-button', '撤销'); revoke.type = 'button';
-    revoke.addEventListener('click', () => action(revoke, async () => { await api('direct-clients/' + encodeURIComponent(client.id), { method: 'DELETE' }); $('direct-token').value = ''; $('direct-token-panel').hidden = true; await loadDirectClients(); toast('网关直传凭证已撤销；已下发 Cookie 仍由蓝奏云控制有效期'); }));
-    row.append(revoke); $('direct-client-list').append(row);
-  }
-}
-$('direct-client-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => {
-  const result = await api('direct-clients', { method: 'POST', json: { name: $('direct-client-name').value, bucket: $('direct-client-bucket').value, days: Number($('direct-client-days').value) } });
-  $('direct-token').value = result.token; $('direct-token-panel').hidden = false; await loadDirectClients(); toast('直传凭证已配发，请复制到可信客户端');
-}); });
-$('copy-direct-token').addEventListener('click', () => copy($('direct-token').value));
-$('clear-direct-token').addEventListener('click', () => { $('direct-token').value = ''; $('direct-token-panel').hidden = true; });
+
 function updateBucketSelection() {
   const bucket = config.buckets.find((item) => item.name === currentBucket);
-  $('bucket-count').textContent = config.buckets.length + ' 个';
-  $('bucket-select').value = bucket ? currentBucket : ''; $('bucket-select').disabled = !config.buckets.length;
-  $('bucket-badge').textContent = bucket ? currentBucket : '未选择存储桶';
-  $('bucket-detail').textContent = bucket ? bucket.objects + ' 个文件 · ' + size(bucket.bytes) + ' · ' + bucket.folders + ' 个网盘目录 · 主目录 ID：' + bucket.folder_id + (bucket.name === config.bucket ? ' · 默认桶' : '') : '按项目创建多个桶，客户端使用各自的桶名。';
-  $('upload-button').disabled = !bucket || uploadBusy; $('delete-bucket').disabled = !bucket;
-  $('sync-remote').disabled = !bucket || syncBusy;
+  $('bucket-select').value = currentBucket;
+  $('bucket-select').disabled = !bucket;
+  $('bucket-detail').textContent = bucket
+    ? `${bucket.objects} 个文件 · ${size(bucket.bytes)} · ${bucket.folders} 个网盘目录 · 主目录 ID ${bucket.folder_id}`
+    : '按项目创建存储桶，每个桶使用独立的蓝奏云目录。';
+  $('upload-button').disabled = !bucket || uploadBusy;
+  $('delete-bucket').disabled = !bucket || bucket.objects > 0 || uploadBusy || syncBusy;
+  $('delete-bucket').title = bucket?.objects ? '仅可删除空桶' : '删除空桶';
+  $('sync-remote').disabled = !bucket || syncBusy || $('sync-remote').hasAttribute('aria-busy');
+  const pair = $('pair-direct-client');
+  pair.disabled = !config.direct_upload_enabled || !bucket || pair.hasAttribute('aria-busy');
+  for (const id of ['search', 'status-filter', 'sort']) $(id).disabled = !bucket;
   const checked = bucket?.remote_checked_at;
-  $('remote-sync-detail').textContent = bucket ? (checked ? '最近核对：' + new Date(checked).toLocaleString('zh-CN', { hour12: false }) + ' · 缓存 ' + bucket.cached_remote_files + ' 个网盘文件' : '尚未完成网盘核对') + (bucket.remote_sync_error ? ' · 核对失败，保留上次结果：' + bucket.remote_sync_error : '') : '创建存储桶后可核对网盘';
+  $('remote-sync-detail').textContent = !bucket ? '仅展示通过网关管理的文件' : (checked
+    ? `最近核对 ${formatTime(checked)} · 缓存 ${bucket.cached_remote_files} 个网盘文件` : '尚未完成网盘核对')
+    + (bucket.remote_sync_error ? ' · 核对失败，保留上次结果：' + bucket.remote_sync_error : '');
 }
-function setPage(page) {
-  const files = page === 'files'; $('files-page').hidden = !files; $('settings-page').hidden = files;
-  $('page-title').textContent = $('main-title').textContent = files ? '文件管理' : '连接设置';
-  $('main-description').textContent = files ? '通过统一接口，管理存放在蓝奏云中的对象。' : '连接你的蓝奏云账号，配置客户端访问方式。';
-  $('go-settings').hidden = !files;
-  document.querySelectorAll('[data-page]').forEach((button) => button.classList.toggle('active', button.dataset.page === page));
+
+// Keep filtering and paging on the server, including the count shown in the footer.
+function clearFilters() {
+  clearTimeout(searchTimer);
+  offset = 0;
+  $('search').value = '';
+  $('status-filter').value = 'all';
+  $('reset-filters').hidden = true;
 }
-function node(tag, className, text) { const el = document.createElement(tag); if (className) el.className = className; if (text !== undefined) el.textContent = text; return el; }
+
+function emptyState(title, detail, label, onClick) {
+  const panel = $('empty-state');
+  panel.querySelector('h2').textContent = title;
+  panel.querySelector('p').textContent = detail;
+  $('empty-settings').textContent = label;
+  $('empty-settings').onclick = onClick;
+  panel.hidden = false;
+}
+
+function renderEmpty(filtered) {
+  if (filtered) {
+    emptyState('没有匹配的文件', '请检查对象路径前缀和网盘状态。', '清除筛选', resetFilters);
+  } else if (currentBucket) {
+    emptyState('当前桶还没有文件', '可在这里上传文件，也可以使用 S3 / OBS 客户端上传。', '选择文件', () => $('upload-button').click());
+  } else if (config.cookie_saved || config.password_saved) {
+    emptyState('创建第一个存储桶', '每个桶对应一组独立的蓝奏云目录。', '创建存储桶', openBucketDialog);
+  } else {
+    emptyState('先连接蓝奏云账号', '登录蓝奏云后，创建存储桶即可上传文件。', '配置连接', () => setPage('settings'));
+  }
+}
+
+function fileRow(item, bucket) {
+  const row = node('tr');
+  const nameCell = node('td');
+  const name = node('div', 'file-name');
+  const picture = item.content_type.startsWith('image/') || /\.(jpe?g|gif|png|webp|svg)$/i.test(item.key);
+  const archive = /\.(zip|rar|gz|tar|7z)$/i.test(item.key);
+  const tile = node('span', 'tile ' + (picture ? 'purple' : archive ? 'amber' : 'blue'));
+  tile.append(icon(picture ? 'picture' : archive ? 'box' : 'file'));
+  const title = node('span', 'key-text');
+  title.title = item.key;
+  const type = item.content_type + (item.part_count > 1 ? ` · ${item.part_count} 个分卷` : '');
+  title.append(node('span', 'key-title', item.key), node('span', 'key-subtitle', type));
+  name.append(tile, title);
+  nameCell.append(name);
+  row.append(nameCell, node('td', '', size(item.size)), node('td', '', formatTime(item.modified)));
+
+  const state = item.status === 'available' && !item.checked_at ? 'unchecked' : item.status;
+  const labels = { available: '正常', unchecked: '待核对', suspect: '待复核', missing: '缺失 / 已移出' };
+  const badge = node('span', 'object-status ' + state, labels[state]);
+  const description = {
+    available: '全部分卷已找到。', unchecked: '上传已完成，等待核对网盘。',
+    suspect: '扫描未找到全部分卷，请再次核对网盘。', missing: '连续两次扫描未找到全部分卷，保留本地映射。',
+  };
+  badge.title = description[state] + (item.checked_at ? ' 核对时间 ' + formatTime(item.checked_at) : '');
+  const status = node('td');
+  status.append(badge);
+  const actions = node('td');
+  const link = node('button', 'text-button');
+  link.append(icon('link'), node('span', '', '获取链接'));
+  link.disabled = item.status !== 'available';
+  link.addEventListener('click', () => getLink(item.key, link, bucket));
+  const remove = node('button', 'icon-button delete');
+  remove.title = '删除文件';
+  remove.setAttribute('aria-label', '删除 ' + item.key);
+  remove.append(icon('trash'));
+  remove.addEventListener('click', () => {
+    pendingDelete = { bucket, key: item.key };
+    $('delete-key').textContent = bucket + '/' + item.key;
+    $('delete-dialog').showModal();
+  });
+  actions.append(link, remove);
+  row.append(status, actions);
+  return row;
+}
+
 async function loadFiles() {
-  const request = ++filesRequest, bucket = currentBucket, prefix = $('search').value, start = offset;
-  $('file-rows').replaceChildren(); $('file-count').textContent = '正在加载…'; $('empty-state').hidden = true;
+  clearTimeout(searchTimer);
+  const request = ++filesRequest;
+  const bucket = currentBucket;
+  const prefix = $('search').value;
+  const status = $('status-filter').value;
+  const filtered = Boolean(prefix) || status !== 'all';
+  const query = new URLSearchParams({ bucket, prefix, status, sort: $('sort').value, offset, limit: pageSize });
+  $('reset-filters').hidden = !filtered;
+  $('file-rows').replaceChildren();
+  $('file-count').classList.remove('unfiltered-total');
+  $('file-count').textContent = '正在加载…';
+  $('pagination-label').textContent = '';
+  $('empty-state').hidden = true;
   $('previous').disabled = $('next').disabled = true;
-  const data = config.buckets.length ? await api('objects?bucket=' + encodeURIComponent(bucket) + '&prefix=' + encodeURIComponent(prefix) + '&offset=' + start + '&limit=' + pageSize) : { items: [], total: 0 };
-  if (request !== filesRequest || bucket !== currentBucket || prefix !== $('search').value || start !== offset) return;
-  if (data.total && start >= data.total) { offset = Math.floor((data.total - 1) / pageSize) * pageSize; return loadFiles(); }
-  total = data.total; $('file-count').textContent = '共 ' + total + ' 个对象'; $('file-rows').replaceChildren();
-  $('empty-state').hidden = data.items.length > 0;
-  if (!data.items.length) {
-    $('empty-state').querySelector('h3').textContent = prefix ? '没有匹配的文件' : config.buckets.length ? '当前桶还没有文件' : '为项目创建第一个桶';
-    $('empty-state').querySelector('p').textContent = prefix ? '试试其他对象路径前缀。' : config.buckets.length ? '上传文件将保存到 ' + bucket + '，也可以使用 S3 / OBS 客户端上传。' : '连接蓝奏云账号后，为不同项目分别创建存储桶，再上传文件。';
-    $('empty-settings').hidden = Boolean(prefix) || Boolean(config.buckets.length);
-    $('empty-settings').textContent = config.cookie_saved || config.password_saved ? '创建存储桶 →' : '配置连接 →';
+  try {
+    const data = bucket ? await api('objects?' + query) : { items: [], total: 0 };
+    if (request !== filesRequest || bucket !== currentBucket) return;
+    const { items, total } = data;
+    if (total && offset >= total) {
+      offset = Math.floor((total - 1) / pageSize) * pageSize;
+      return loadFiles();
+    }
+    if (!total) offset = 0;
+    $('file-count').textContent = `${filtered ? '匹配' : '共'} ${total} 个文件`;
+    $('file-rows').replaceChildren(...items.map((item) => fileRow(item, bucket)));
+    $('file-count').classList.toggle('unfiltered-total', !filtered);
+    if (!items.length) renderEmpty(filtered);
+    $('pagination-label').textContent = total ? `${offset + 1}–${offset + items.length} / ${total}` : '暂无文件';
+    $('previous').disabled = offset === 0;
+    $('next').disabled = offset + pageSize >= total;
+    return true;
+  } catch (error) {
+    if (request !== filesRequest || bucket !== currentBucket) return;
+    $('file-count').textContent = '加载失败';
+    emptyState('文件列表加载失败', error.message, '重新加载', () => $('refresh').click());
+    return false;
   }
-  for (const item of data.items) {
-    const row = node('tr'), nameCell = node('td'), name = node('div', 'file-name');
-    name.append(node('span', 'file-icon', '▤'));
-    const title = node('span', 'key-text', item.key); title.title = item.key;
-    title.append(node('span', 'key-subtitle', item.content_type + (item.part_count > 1 ? ' · ' + item.part_count + ' 个分卷' : ''))); name.append(title); nameCell.append(name);
-    row.append(nameCell, node('td', '', size(item.size)), node('td', '', new Date(item.modified).toLocaleString('zh-CN', { hour12: false })));
-    const state = item.status || 'available', stateCell = node('td');
-    const badge = node('span', 'object-status ' + state, state === 'missing' ? '缺失 / 已移出' : state === 'suspect' ? '待复核' : item.checked_at ? '正常' : '待核对');
-    badge.title = state === 'missing' ? '连续两次完整扫描未找到全部分卷，保留本地映射，重新出现后自动恢复。' : state === 'suspect' ? '一次完整扫描未找到全部分卷，请再次核对网盘。' : '客户端对象路径与蓝奏云物理文件的映射保存在本地数据库。';
-    stateCell.append(badge, node('span', 'key-subtitle', item.checked_at ? new Date(item.checked_at).toLocaleString('zh-CN', { hour12: false }) : '上传已完成，等待远端核对')); row.append(stateCell);
-    const actions = node('td');
-    const link = node('button', '', '获取链接 ↗'); link.addEventListener('click', () => getLink(item.key, link, bucket));
-    link.disabled = state !== 'available';
-    const remove = node('button', 'delete', '删除'); remove.addEventListener('click', () => { deleteKey = item.key; deleteObjectBucket = bucket; $('delete-key').textContent = bucket + '/' + item.key; $('delete-dialog').showModal(); });
-    actions.append(link, remove); row.append(actions); $('file-rows').append(row);
-  }
-  $('pagination-label').textContent = total ? (offset + 1) + '–' + Math.min(offset + data.items.length, total) + ' / ' + total : '暂无文件';
-  $('previous').disabled = offset === 0; $('next').disabled = offset + pageSize >= total;
 }
-async function copy(value) {
-  try { await navigator.clipboard.writeText(value); toast('已复制到剪贴板'); }
-  catch { const input = node('textarea'); input.value = value; document.body.append(input); input.select(); const ok = document.execCommand('copy'); input.remove(); toast(ok ? '已复制到剪贴板' : '请手动选择链接并复制', !ok); }
+
+function resetFilters() {
+  clearFilters();
+  loadFiles();
 }
-async function getLink(key, button, bucket) {
-  button.disabled = true; button.textContent = '正在解析…';
-  try { const result = await api('objects/link?bucket=' + encodeURIComponent(bucket) + '&key=' + encodeURIComponent(key));
-    $('link-key').textContent = bucket + '/' + key; $('gateway-link').value = result.download_url; $('direct-link').value = result.url;
-    $('single-links').hidden = result.split; $('manifest-link').value = result.manifest_url; $('link-note').textContent = result.note;
-    $('download-mode').textContent = result.split ? '分卷下载清单 · 1 小时有效' : '直链跳转地址 · 1 小时有效';
-    $('share-link').value = result.share_url + (result.password ? ' 密码：' + result.password : ''); $('link-dialog').showModal();
-  } catch (error) { toast(error.message, true); } finally { button.disabled = false; button.textContent = '获取链接 ↗'; }
-}
-async function action(button, operation) {
-  button.disabled = true; try { await operation(); } catch (error) { toast(error.message, true); } finally { button.disabled = false; if (config.buckets) updateBucketSelection(); }
-}
-$('login-form').addEventListener('submit', async (event) => {
-  event.preventDefault(); $('login-error').textContent = '';
-  const button = event.submitter; button.disabled = true;
-  try { const result = await api('login', { method: 'POST', json: { password: $('admin-password').value } }); csrf = result.csrf; $('admin-password').value = ''; await enter(); }
-  catch (error) { $('login-error').textContent = error.message; } finally { button.disabled = false; }
+
+$('reset-filters').addEventListener('click', resetFilters);
+$('search').addEventListener('input', () => {
+  filesRequest++;
+  clearTimeout(searchTimer);
+  offset = 0;
+  searchTimer = setTimeout(loadFiles, 250);
 });
-$('logout').addEventListener('click', () => action($('logout'), async () => { await api('logout', { method: 'POST' }); showLogin(); }));
-document.querySelectorAll('[data-page]').forEach((button) => button.addEventListener('click', () => setPage(button.dataset.page)));
-$('go-settings').addEventListener('click', () => setPage('settings'));
-$('empty-settings').addEventListener('click', () => { if (!config.buckets.length && (config.cookie_saved || config.password_saved)) openBucketDialog(); else setPage('settings'); });
-$('copy-endpoint').addEventListener('click', () => copy(config.endpoint));
-$('refresh').addEventListener('click', () => action($('refresh'), async () => { await loadConfig(); await loadFiles(); toast('列表已刷新'); }));
+for (const id of ['status-filter', 'sort']) {
+  $(id).addEventListener('change', () => { offset = 0; loadFiles(); });
+}
+$('previous').addEventListener('click', () => { offset = Math.max(0, offset - pageSize); loadFiles(); });
+$('next').addEventListener('click', () => { offset += pageSize; loadFiles(); });
+$('bucket-select').addEventListener('change', () => {
+  currentBucket = $('bucket-select').value;
+  updateBucketSelection();
+  resetFilters();
+});
+
+$('refresh').addEventListener('click', () => action($('refresh'), async () => {
+  if (await loadConfig({ refreshFiles: true })) toast('列表已刷新');
+}));
 $('sync-remote').addEventListener('click', () => action($('sync-remote'), async () => {
-  const bucket = currentBucket; syncBusy = true; $('sync-remote').textContent = '正在核对…';
+  const bucket = currentBucket;
+  const generation = sessionGeneration;
+  syncBusy = true;
+  updateBucketSelection();
+  $('sync-remote').querySelector('span').textContent = '正在核对…';
   try {
     const result = await api('remote/sync?bucket=' + encodeURIComponent(bucket), { method: 'POST' });
-    toast(bucket + ' 核对完成：' + result.file_count + ' 个网盘文件，' + result.suspect + ' 个待复核，' + result.missing + ' 个缺失', Boolean(result.suspect || result.missing));
+    toast(`${bucket} 核对完成，${result.file_count} 个网盘文件，${result.suspect} 个待复核，${result.missing} 个缺失`,
+      Boolean(result.suspect || result.missing));
   } finally {
-    syncBusy = false; $('sync-remote').textContent = '核对网盘'; await loadConfig(); await loadFiles();
+    if (generation === sessionGeneration) {
+      syncBusy = false;
+      $('sync-remote').querySelector('span').textContent = '核对网盘';
+      await loadConfig({ refreshFiles: true });
+    }
   }
 }));
-$('search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { offset = 0; loadFiles().catch((error) => toast(error.message, true)); }, 250); });
-$('previous').addEventListener('click', () => { offset = Math.max(0, offset - pageSize); loadFiles().catch((error) => toast(error.message, true)); });
-$('next').addEventListener('click', () => { offset += pageSize; loadFiles().catch((error) => toast(error.message, true)); });
-$('account-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => {
-  await api('account', { method: 'POST', json: { username: $('username').value, password: $('lanzou-password').value, cookie: $('cookie').value, user_agent: $('user-agent').value } });
-  $('lanzou-password').value = ''; $('cookie').value = ''; await loadConfig('account'); $('stat-connection').textContent = '已连接'; toast('蓝奏云登录成功');
-}); });
-$('check-connection').addEventListener('click', () => action($('check-connection'), async () => {
-  try { await api('account/check', { method: 'POST' }); await loadConfig(); toast('蓝奏云连接正常'); }
-  catch (error) { $('stat-connection').textContent = '连接失败'; $('connection-detail').textContent = '请检查账号配置或重新登录'; throw error; }
-}));
-$('gateway-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => {
-  await api('config', { method: 'PUT', json: { bucket: $('bucket').value, folder_id: Number($('folder-id').value), max_size_mb: Number($('max-size').value), chunk_size_mb: Number($('chunk-size').value), folder_file_limit: Number($('folder-file-limit').value), access_key: $('access-key').value, secret_key: $('secret-key').value } });
-  $('secret-key').value = ''; $('secret-key').type = 'password'; $('reveal-secret').textContent = '显示'; await loadConfig('gateway'); toast('网关设置已保存');
-}); });
-$('reveal-secret').addEventListener('click', () => action($('reveal-secret'), async () => {
-  if ($('secret-key').type === 'text') { $('secret-key').type = 'password'; $('reveal-secret').textContent = '显示'; return; }
-  if (!$('secret-key').value) $('secret-key').value = (await api('credentials')).secret_key;
-  $('secret-key').type = 'text'; $('reveal-secret').textContent = '隐藏';
-}));
+
+async function copy(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    toast('已复制到剪贴板');
+  } catch {
+    const input = node('textarea');
+    input.value = value;
+    (document.querySelector('dialog[open]') || document.body).append(input);
+    try {
+      input.select();
+      if (!document.execCommand('copy')) throw new Error();
+      toast('已复制到剪贴板');
+    } catch {
+      toast('复制失败，请手动选择并复制', true);
+    } finally {
+      input.remove();
+    }
+  }
+}
+
+async function getLink(key, button, bucket) {
+  const label = button.querySelector('span');
+  label.textContent = '解析中…';
+  await action(button, async () => {
+    const result = await api('objects/link?' + new URLSearchParams({ bucket, key }));
+    if (!button.isConnected || $('files-page').hidden || document.querySelector('dialog[open]')) return;
+    $('link-key').textContent = bucket + '/' + key;
+    $('gateway-link').value = result.download_url;
+    $('direct-link').value = result.url;
+    $('single-links').hidden = result.split;
+    $('manifest-link').value = result.manifest_url;
+    $('link-note').textContent = result.note;
+    $('download-mode').textContent = result.split ? '分卷下载清单 · 1 小时有效' : '直链跳转地址 · 1 小时有效';
+    $('share-link').value = result.share_url + (result.password ? ' 密码：' + result.password : '');
+    $('link-dialog').showModal();
+  });
+  label.textContent = '获取链接';
+}
+
+$('copy-endpoint').addEventListener('click', () => copy(config.endpoint));
 $('close-dialog').addEventListener('click', () => $('link-dialog').close());
-document.querySelectorAll('.copy-link').forEach((button) => button.addEventListener('click', () => copy($(button.dataset.target).value)));
+for (const button of document.querySelectorAll('.copy-link')) {
+  button.addEventListener('click', () => copy($(button.dataset.target).value));
+}
 $('cancel-delete').addEventListener('click', () => $('delete-dialog').close());
 $('confirm-delete').addEventListener('click', () => action($('confirm-delete'), async () => {
-  await api('objects?bucket=' + encodeURIComponent(deleteObjectBucket) + '&key=' + encodeURIComponent(deleteKey), { method: 'DELETE' }); $('delete-dialog').close();
-  if (offset >= total - 1) offset = Math.max(0, offset - pageSize); await loadFiles(); await loadConfig(); toast('文件已删除');
+  await api('objects?' + new URLSearchParams(pendingDelete), { method: 'DELETE' });
+  $('delete-dialog').close();
+  await loadConfig({ refreshFiles: true });
+  toast('文件已删除');
 }));
-$('cleanup').addEventListener('click', () => action($('cleanup'), async () => { const result = await api('cleanup', { method: 'POST' }); await loadConfig(); toast(result.pending ? '部分文件仍未清理，请检查蓝奏云连接' : '清理完成', !!result.pending); }));
-$('upload-button').addEventListener('click', () => { if (!uploadBusy) $('file-picker').click(); });
-function upload(file, bucket) { return new Promise((resolve, reject) => {
-  const xhr = new XMLHttpRequest(); activeUpload = xhr; xhr.open('PUT', '/api/objects/upload?bucket=' + encodeURIComponent(bucket) + '&key=' + encodeURIComponent(file.name));
-  xhr.setRequestHeader('X-CSRF-Token', csrf); xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-  xhr.upload.addEventListener('progress', (event) => { if (event.lengthComputable) {
-    const percent = Math.round(event.loaded / event.total * 100); $('progress').value = percent;
-    $('upload-percent').textContent = percent === 100 ? '正在写入蓝奏云…' : percent + '%';
-  } });
-  xhr.addEventListener('load', () => { let result; try { result = JSON.parse(xhr.responseText); } catch { result = {}; }
-    if (xhr.status >= 200 && xhr.status < 300) resolve(result); else { if (xhr.status === 401) showLogin(); reject(new Error(result.message || '上传失败')); }
-  }); xhr.addEventListener('error', () => reject(new Error('网络中断，上传失败'))); xhr.addEventListener('abort', () => reject(new Error('上传已取消'))); xhr.send(file);
-}); }
+
+// Upload sequentially to the selected bucket. A failed file does not discard the rest of the batch.
+function upload(file, bucket) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    activeUpload = xhr;
+    xhr.open('PUT', '/api/objects/upload?' + new URLSearchParams({ bucket, key: file.name }));
+    xhr.setRequestHeader('X-CSRF-Token', csrf);
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    xhr.upload.addEventListener('progress', (event) => {
+      if (!event.lengthComputable || !event.total) return;
+      const percent = Math.round(event.loaded / event.total * 100);
+      $('progress').value = percent;
+      $('upload-percent').textContent = percent === 100 ? '正在写入蓝奏云…' : percent + '%';
+    });
+    xhr.addEventListener('load', () => {
+      if (xhr.status === 401) showLogin();
+      let result;
+      try { result = JSON.parse(xhr.responseText); } catch { result = {}; }
+      if (xhr.status >= 200 && xhr.status < 300 && result.key === file.name) resolve();
+      else reject(new Error(result.message || '上传失败，请刷新列表确认文件状态'));
+    });
+    xhr.addEventListener('error', () => reject(new Error('网络中断，上传失败')));
+    xhr.addEventListener('abort', () => reject(new Error('上传已取消')));
+    xhr.send(file);
+  });
+}
+
+$('upload-button').addEventListener('click', () => $('file-picker').click());
+$('close-result').addEventListener('click', () => { $('upload-result').hidden = true; });
 $('file-picker').addEventListener('change', async () => {
-  if (uploadBusy) return; const files = [...$('file-picker').files]; if (!files.length) return;
-  const uploadBucket = currentBucket;
-  uploadBusy = true; $('upload-button').disabled = true; $('upload-progress').hidden = false; let completed = 0;
-  try { for (const file of files) {
-    if (file.size > config.max_size_mb * 1024 * 1024) throw new Error(file.name + ' 超出 ' + config.max_size_mb + ' MiB 上传上限');
-    $('upload-label').textContent = '上传到 ' + uploadBucket + '：' + file.name + '（' + (completed + 1) + '/' + files.length + '）'; $('progress').value = 0;
-    await upload(file, uploadBucket); completed++;
-  } toast('已上传 ' + completed + ' 个文件'); }
-  catch (error) { toast(error.message + (completed ? '；已完成 ' + completed + ' 个文件' : ''), true); }
-  finally { activeUpload = null; uploadBusy = false; updateBucketSelection(); $('upload-progress').hidden = true; $('file-picker').value = ''; offset = 0;
-    try { if (csrf) { await loadConfig(); await loadFiles(); } } catch (error) { toast(error.message, true); }
+  const files = [...$('file-picker').files];
+  $('file-picker').value = '';
+  if (uploadBusy || !files.length || !currentBucket) return;
+  const bucket = currentBucket;
+  const generation = sessionGeneration;
+  const limit = config.max_size_mb;
+  const failures = [];
+  uploadBusy = true;
+  updateBucketSelection();
+  $('upload-result').hidden = true;
+  $('upload-progress').hidden = false;
+  for (const [index, file] of files.entries()) {
+    $('upload-label').textContent = `上传到 ${bucket} · ${index + 1}/${files.length} · ${file.name}`;
+    $('progress').value = 0;
+    $('upload-percent').textContent = '0%';
+    try {
+      if (file.size > limit * 1024 * 1024) throw new Error(`超出 ${limit} MiB 上传上限`);
+      await upload(file, bucket);
+    } catch (error) {
+      failures.push(node('li', '', `${file.name}：${error.message}`));
+    }
+    if (generation !== sessionGeneration) return;
+  }
+  activeUpload = null;
+  uploadBusy = false;
+  updateBucketSelection();
+  $('upload-progress').hidden = true;
+  if (failures.length) {
+    $('upload-summary').textContent = `${bucket} · 成功 ${files.length - failures.length} 个，失败 ${failures.length} 个`;
+    $('upload-failures').replaceChildren(...failures);
+    $('upload-result').hidden = false;
+  } else {
+    toast(`已上传 ${files.length} 个文件到 ${bucket}`);
+  }
+  if (failures.length === files.length) return;
+  try {
+    if (bucket === currentBucket) offset = 0;
+    await loadConfig({ refreshFiles: true });
+  } catch (error) {
+    toast(error.message, true);
   }
 });
-$('bucket-select').addEventListener('change', () => { currentBucket = $('bucket-select').value; updateBucketSelection(); offset = 0; $('search').value = ''; loadFiles().catch((error) => toast(error.message, true)); });
-function openBucketDialog() { $('new-bucket-name').value = config.buckets.length ? '' : config.bucket; $('bucket-dialog').showModal(); $('new-bucket-name').focus(); }
+
+function openBucketDialog() {
+  $('new-bucket-name').value = config.buckets.length ? '' : config.bucket;
+  $('bucket-dialog').showModal();
+  $('new-bucket-name').focus();
+}
+
+function onSubmit(form, operation) {
+  $(form).addEventListener('submit', (event) => {
+    event.preventDefault();
+    const button = event.submitter || $(form).querySelector('button[type=submit]');
+    action(button, operation);
+  });
+}
+
 $('new-bucket').addEventListener('click', openBucketDialog);
 $('cancel-bucket').addEventListener('click', () => $('bucket-dialog').close());
-$('bucket-form').addEventListener('submit', (event) => { event.preventDefault(); action(event.submitter, async () => {
-  const result = await api('buckets', { method: 'POST', json: { name: $('new-bucket-name').value } }); currentBucket = result.name;
-  $('bucket-dialog').close(); await loadConfig(); offset = 0; $('search').value = ''; await loadFiles(); toast('存储桶已创建，对应蓝奏云目录 ID：' + result.folder_id);
-}); });
-$('delete-bucket').addEventListener('click', () => { bucketToDelete = currentBucket; $('delete-bucket-name').textContent = bucketToDelete; $('delete-bucket-dialog').showModal(); });
+onSubmit('bucket-form', async () => {
+  const name = $('new-bucket-name').value;
+  if (config.buckets.some((bucket) => bucket.name === name)) throw new Error('存储桶已存在，请使用其他名称');
+  const result = await api('buckets', { method: 'POST', json: { name } });
+  $('bucket-dialog').close();
+  await loadConfig({ selectBucket: result.name, refreshFiles: true });
+  toast(`已创建存储桶 ${result.name}，蓝奏云目录 ID ${result.folder_id}`);
+});
+$('delete-bucket').addEventListener('click', () => {
+  bucketToDelete = currentBucket;
+  $('delete-bucket-name').textContent = bucketToDelete;
+  $('delete-bucket-dialog').showModal();
+});
 $('cancel-delete-bucket').addEventListener('click', () => $('delete-bucket-dialog').close());
 $('confirm-delete-bucket').addEventListener('click', () => action($('confirm-delete-bucket'), async () => {
-  await api('buckets?name=' + encodeURIComponent(bucketToDelete), { method: 'DELETE' }); $('delete-bucket-dialog').close();
-  currentBucket = ''; await loadConfig(); offset = 0; $('search').value = ''; await loadFiles(); toast('空桶及对应网盘目录已删除');
+  await api('buckets?name=' + encodeURIComponent(bucketToDelete), { method: 'DELETE' });
+  $('delete-bucket-dialog').close();
+  await loadConfig({ refreshFiles: true });
+  toast('空桶及对应网盘目录已删除');
 }));
-(async () => { try { const result = await api('session'); csrf = result.csrf; await enter(); } catch { showLogin(); } })();
+
+// Account, gateway and client settings.
+onSubmit('account-form', async () => {
+  await api('account', { method: 'POST', json: {
+    username: $('username').value, password: $('lanzou-password').value,
+    cookie: $('cookie').value, user_agent: $('user-agent').value,
+  } });
+  $('lanzou-password').value = $('cookie').value = '';
+  await loadConfig({ forms: 'account', refreshFiles: true });
+  toast('蓝奏云登录成功');
+});
+$('check-connection').addEventListener('click', () => action($('check-connection'), async () => {
+  try {
+    await api('account/check', { method: 'POST' });
+    await loadConfig();
+    toast('蓝奏云连接正常');
+  } catch (error) {
+    $('stat-connection').textContent = '连接失败';
+    $('connection-detail').textContent = '请检查账号配置或重新登录';
+    throw error;
+  }
+}));
+onSubmit('gateway-form', async () => {
+  await api('config', { method: 'PUT', json: {
+    bucket: $('bucket').value, folder_id: Number($('folder-id').value),
+    max_size_mb: Number($('max-size').value), chunk_size_mb: Number($('chunk-size').value),
+    folder_file_limit: Number($('folder-file-limit').value),
+    access_key: $('access-key').value, secret_key: $('secret-key').value,
+  } });
+  $('secret-key').value = '';
+  $('secret-key').type = 'password';
+  $('reveal-secret').textContent = '显示';
+  await loadConfig({ forms: 'gateway' });
+  toast('网关设置已保存');
+});
+$('reveal-secret').addEventListener('click', () => action($('reveal-secret'), async () => {
+  const field = $('secret-key');
+  const show = field.type === 'password';
+  if (show && !field.value) field.value = (await api('credentials')).secret_key;
+  field.type = show ? 'text' : 'password';
+  $('reveal-secret').textContent = show ? '隐藏' : '显示';
+}));
+$('cleanup').addEventListener('click', () => action($('cleanup'), async () => {
+  const result = await api('cleanup', { method: 'POST' });
+  await loadConfig();
+  toast(result.pending ? '部分文件仍未清理，请检查蓝奏云连接' : '清理完成', !!result.pending);
+}));
+
+function clearDirectToken() {
+  $('direct-token').value = '';
+  $('direct-token-panel').hidden = true;
+}
+async function loadDirectClients() {
+  const result = await api('direct-clients');
+  $('direct-client-list').replaceChildren();
+  for (const client of result.items) {
+    const row = node('p', 'help');
+    const expires = formatTime(client.expires * 1000);
+    row.append(node('span', '', `${client.name} · ${client.bucket || '全部桶'} · 到期 ${expires}`));
+    const revoke = node('button', 'text-button', '撤销');
+    revoke.type = 'button';
+    revoke.addEventListener('click', () => action(revoke, async () => {
+      await api('direct-clients/' + encodeURIComponent(client.id), { method: 'DELETE' });
+      clearDirectToken();
+      await loadDirectClients();
+      toast('网关直传凭证已撤销，已下发 Cookie 仍由蓝奏云控制有效期');
+    }));
+    row.append(revoke);
+    $('direct-client-list').append(row);
+  }
+}
+onSubmit('direct-client-form', async () => {
+  const result = await api('direct-clients', { method: 'POST', json: {
+    name: $('direct-client-name').value, bucket: $('direct-client-bucket').value,
+    days: Number($('direct-client-days').value),
+  } });
+  $('direct-token').value = result.token;
+  $('direct-token-panel').hidden = false;
+  await loadDirectClients();
+  toast('直传凭证已配发，请复制到可信客户端');
+});
+$('copy-direct-token').addEventListener('click', () => copy($('direct-token').value));
+$('clear-direct-token').addEventListener('click', clearDirectToken);
+
+for (const button of document.querySelectorAll('[data-page]')) {
+  button.addEventListener('click', () => setPage(button.dataset.page));
+}
+$('go-settings').addEventListener('click', () => setPage('settings'));
+$('retry-config').addEventListener('click', () => action($('retry-config'), enter));
+$('show-password').addEventListener('click', () => setPasswordVisibility($('admin-password').type === 'password'));
+onSubmit('login-form', async () => {
+  $('login-error').textContent = '';
+  try {
+    const result = await api('login', { method: 'POST', json: { password: $('admin-password').value } });
+    csrf = result.csrf;
+    $('admin-password').value = '';
+    setPasswordVisibility(false);
+    await enter();
+  } catch (error) {
+    $('login-error').textContent = error.message;
+  }
+});
+$('logout').addEventListener('click', () => action($('logout'), async () => {
+  await api('logout', { method: 'POST' });
+  showLogin();
+}));
+
+(async () => {
+  try {
+    const result = await api('session');
+    csrf = result.csrf;
+    await enter();
+  } catch {
+    showLogin();
+  }
+})();

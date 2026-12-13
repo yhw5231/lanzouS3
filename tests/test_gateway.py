@@ -250,3 +250,41 @@ def test_limits_and_multipart_validation(gateway):
         s3.complete_multipart_upload(Bucket="limits", Key="bad", UploadId=upload,
             MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": '"invalid"'}]})
     assert exc.value.response["Error"]["Code"] == "InvalidPart"
+
+
+def test_admin_object_filters_sort_and_paging(gateway, admin, tmp_path):
+    storage = gateway["app"].state.storage
+    storage.create_bucket("library")
+    storage.create_bucket("another")
+    scoped = storage.scope("library")
+    source = tmp_path / "entry"
+    for key, size in [("a%_1", 5), ("a%_2", 5), ("abc3", 9), ("中文/a", 1), ("中文/b", 3)]:
+        source.write_bytes(b"x" * size)
+        scoped.put(key, source, "text/plain", {})
+    storage.scope("another").put("a%_1", source, "text/plain", {})
+    with storage.db.connect() as connection:
+        connection.execute("UPDATE objects SET modified='2026-01-01',checked_at='2026-02-01' WHERE bucket='library'")
+        connection.execute("UPDATE objects SET checked_at='',modified='2026-01-13' WHERE key='abc3'")
+        connection.execute("UPDATE objects SET status='suspect' WHERE key='中文/a'")
+        connection.execute("UPDATE objects SET status='missing' WHERE key='中文/b'")
+
+    def page(expected, total, **options):
+        result = admin.get("/api/objects", params={"bucket": "library", **options}).json()
+        assert result["total"] == total
+        assert [row["key"] for row in result["items"]] == expected
+
+    page(["a%_1", "a%_2"], 2, status="normal", prefix="a%_")
+    page(["abc3"], 1, status="unchecked")
+    page(["中文/a"], 1, status="suspect", prefix="中文/")
+    page(["中文/b"], 1, status="missing")
+    page([], 0, status="normal", prefix="中文/")
+    page(["abc3", "a%_1"], 5, sort="-size", limit=2)
+    page(["a%_2", "中文/b"], 5, sort="-size", offset=2, limit=2)
+    page(["中文/a"], 5, sort="size", limit=1)
+    page(["a%_2", "a%_1"], 2, sort="-key", prefix="a%_")
+    page(["abc3", "a%_1"], 5, sort="-modified", limit=2)
+    page(["abc3"], 5, sort="modified", limit=1, offset=4)
+    for invalid in ({"sort": "unknown"}, {"status": "unknown"}):
+        assert admin.get("/api/objects", params={"bucket": "library", **invalid}).status_code == 422
+    config = admin.get("/api/config").json()
+    assert config["objects"] == 6 and config["bytes"] == 26
